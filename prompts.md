@@ -52,3 +52,7 @@ Gigabyte B760M DS3H DDR4, Socket LGA 1700, Intel B760, mATX, Ret
 # 9. Разграничение доступа
 
 [Диалог разграничение доступа](https://share.google/aimode/3veDLFkzW10wF4ZXk)
+
+# 10. Восстановление данных
+
+[Восстановление данных в TrueNAS](https://share.google/aimode/KT2gur6KlP4n2KBwG)
