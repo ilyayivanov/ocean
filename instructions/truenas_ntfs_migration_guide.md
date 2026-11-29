@@ -132,7 +132,14 @@ tmux new -s copy
 2. **Запустите потоковое копирование всего диска с индикатором прогресса:**
    ```bash
    sudo -v
-   tar -C /mnt/legacy_hdd      --exclude='System Volume Information'      --exclude='$RECYCLE.BIN'      --exclude='target'      --exclude='node_modules'      --exclude='.gradle'      --exclude='.m2'      -cf - . | pv -s $(df -B1 --output=used /mnt/legacy_hdd | tail -1) | sudo -u backup_admin tar -C /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА> --no-same-owner --no-same-permissions -xf -
+   tar -C /mnt/legacy_hdd \
+     --exclude='System Volume Information' \
+     --exclude='$RECYCLE.BIN' \
+     --exclude='target' \
+     --exclude='node_modules' \
+     --exclude='.gradle' \
+     --exclude='.m2' \
+     -cf - . | pv -s $(df -B1 --output=used /mnt/legacy_hdd | tail -1) | sudo -u backup_admin tar -C /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА> --no-same-owner --no-same-permissions -xf -
    ```
    **Что делают параметры команды:**
    * `sudo -v` — кэширует пароль администратора перед запуском пайпа (таймаут 15 минут проверяется только в момент старта, запущенный процесс не прервётся).
@@ -166,7 +173,9 @@ tmux new -s copy
    sudo -v
    USED_BYTES=$(sudo ntfsinfo -m /dev/<РАЗДЕЛ> | awk '/Cluster Size:/{cs=$3} /Free Clusters:/{fc=$3} /Volume Size in Clusters:/{vc=$5} END{print (vc-fc)*cs}')
 
-   sudo -u backup_admin ntfsclone --save-image -o - /dev/<РАЗДЕЛ> |      pv -pterab -s "$USED_BYTES" |      sudo -u backup_admin tee /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/disk_<РАЗДЕЛ>.ntfs.img > /dev/null
+   sudo -u backup_admin ntfsclone --save-image -o - /dev/<РАЗДЕЛ> | \
+     pv -pterab -s "$USED_BYTES" | \
+     sudo -u backup_admin tee /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/disk_<РАЗДЕЛ>.ntfs.img > /dev/null
    ```
    *(Убедитесь, что убрали угловые скобки при подстановке имени раздела, например `/dev/sdb2`, иначе Bash выдаст синтаксическую ошибку)*.
 
@@ -181,7 +190,9 @@ tmux new -s copy
 4. **Как работать с готовым образом `.ntfs.img` после отключения физического HDD:**
    Сжатый образ `.ntfs.img` нельзя примонтировать напрямую. Чтобы открыть файлы, разверните его в RAW-образ на высокоскоростном пуле ZFS (пустые области ZFS автоматически сожмёт):
    ```bash
-   sudo -u backup_admin ntfsclone --restore-image      -o /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/disk_<РАЗДЕЛ>.img      /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/disk_<РАЗДЕЛ>.ntfs.img
+   sudo -u backup_admin ntfsclone --restore-image \
+     -o /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/disk_<РАЗДЕЛ>.img \
+     /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/disk_<РАЗДЕЛ>.ntfs.img
    ```
    После этого примонтируйте распакованный `.img` для чтения файлов одним из способов, описанных в разделе **«Монтирование и просмотр готового RAW-образа `.img`»** ниже. *(После работы исходный `.ntfs.img` можно удалить или оставить в качестве сжатого бэкапа)*.
 
@@ -321,7 +332,10 @@ ntfsinfo -m /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/
 
 1. **Быстрая проверка по именам и размеру файлов (рекомендуется):**
    ```bash
-   sudo -u backup_admin rsync -rni --size-only --delete      --exclude='System Volume Information'      --exclude='$RECYCLE.BIN'      /mnt/legacy_hdd/<ИСХОДНАЯ_ПАПКА>/ /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/
+   sudo -u backup_admin rsync -rni --size-only --delete \
+     --exclude='System Volume Information' \
+     --exclude='$RECYCLE.BIN' \
+     /mnt/legacy_hdd/<ИСХОДНАЯ_ПАПКА>/ /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/
    ```
    *(Если при копировании через `tar` вы исключали папки вроде `target` или `node_modules`, добавьте их и сюда через `--exclude=...`)*.
    * **Пустой вывод** означает, что все файлы на месте, их размеры совпадают и лишних файлов нет.
@@ -330,14 +344,62 @@ ntfsinfo -m /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/
 2. **Строгая побайтовая проверка по контрольным суммам (опционально):**
    Если нужно на 100% исключить повреждение байтов внутри файлов при совпадении их размеров (команда читает все файлы целиком, поэтому занимает много времени):
    ```bash
-   sudo -u backup_admin rsync -rnic --delete      --exclude='System Volume Information'      --exclude='$RECYCLE.BIN'      /mnt/legacy_hdd/<ИСХОДНАЯ_ПАПКА>/ /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/
+   sudo -u backup_admin rsync -rnic --delete \
+     --exclude='System Volume Information' \
+     --exclude='$RECYCLE.BIN' \
+     /mnt/legacy_hdd/<ИСХОДНАЯ_ПАПКА>/ /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/
    ```
    * **Пустой вывод** гарантирует полную побайтовую идентичность копии и оригинала.
    * Строки вида `>fc........` укажут на файлы, у которых отличается контрольная сумма.
 
 ---
 
-## Шаг 6. Завершение работы, возврат защиты и отключение диска
+## Шаг 6. Резервное копирование сжатого образа `.img` на внешний NTFS-диск (опционально)
+
+На пуле ZFS образ `.img` (полученный через `ddrescue` или `ntfsclone`) занимает мало места благодаря встроенному прозрачному сжатию ZFS. При обычном копировании (`cp` или `rsync`) на внешний жёсткий диск с файловой системой NTFS пустые блоки (нули) развернутся обратно, и файл займёт полный объём исходного накопителя. Чтобы сохранить компактный размер бэкапа, сожмите образ на лету перед записью.
+
+> **Важно:** Не используйте встроенное прозрачное сжатие NTFS (`mount -o compression` в `ntfs3`): на файлах объёмом в сотни гигабайт оно работает крайне медленно и может вызывать проблемы при открытии диска в Windows.
+
+1. **Подключите целевой внешний NTFS-диск** к `VM 101` (как описано в Шаге 1) и смонтируйте его в Ubuntu с правами на запись (`rw`):
+   ```bash
+   lsblk -f
+   sudo mkdir -p /mnt/backup_hdd
+   sudo mount -t ntfs3 -o rw,uid=1000,gid=1000 /dev/<РАЗДЕЛ_БЭКАП_HDD> /mnt/backup_hdd
+   ```
+
+2. **Выберите способ сжатия и запустите копирование (внутри сессии `tmux`):**
+
+   * **Способ А — Многопоточное сжатие через `zstd` (рекомендуемый и универсальный):**
+     Подходит для любых образов (включая образы с битыми секторами и повреждённой ФС). Использует все ядра процессора и сжимает как пустые области, так и сами данные:
+     ```bash
+     sudo apt update && sudo apt install -y zstd pv
+     pv /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/disk_<РАЗДЕЛ>.img | zstd -T0 -3 -o /mnt/backup_hdd/disk_<РАЗДЕЛ>.img.zst
+     cp /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/disk_<РАЗДЕЛ>.map /mnt/backup_hdd/
+     ```
+     * `-T0` — задействует все доступные ядра CPU.
+     * `-3` — оптимальный баланс скорости и степени сжатия (можно указать `-1` для максимальной скорости).
+     * **Как распаковать обратно в будущем:** `zstd -d /mnt/backup_hdd/disk_<РАЗДЕЛ>.img.zst -o /куда/распаковать/disk.img`
+
+   * **Способ Б — Конвертация в компактный образ `ntfsclone` (только если ФС внутри `.img` не повреждена):**
+     Отбрасывает неиспользуемые кластеры (включая «мусор» от ранее удалённых файлов, который `zstd` будет сжимать дольше):
+     ```bash
+     sudo apt update && sudo apt install -y ntfs-3g pv
+     USED_BYTES=$(ntfsinfo -m /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/disk_<РАЗДЕЛ>.img | awk '/Cluster Size:/{cs=$3} /Free Clusters:/{fc=$3} /Volume Size in Clusters:/{vc=$5} END{print (vc-fc)*cs}')
+
+     ntfsclone --save-image -o - /mnt/nas/<ПУТЬ_К_ДАТАСЕТУ>/<ЦЕЛЕВАЯ_ПАПКА>/disk_<РАЗДЕЛ>.img | \
+       pv -pterab -s "$USED_BYTES" > /mnt/backup_hdd/disk_<РАЗДЕЛ>.ntfs.img
+     ```
+     *(Распаковка обратно в RAW-образ выполняется командой `ntfsclone --restore-image -o disk.img disk.ntfs.img`, как показано в Варианте В Шага 4).*
+
+3. **После завершения записи отмонтируйте внешний диск** перед физическим отключением:
+   ```bash
+   sync
+   sudo umount /mnt/backup_hdd
+   ```
+
+---
+
+## Шаг 7. Завершение работы, возврат защиты и отключение диска
 
 После завершения переноса и проверки всех данных отключите внешний диск и верните систему в штатный защищённый режим:
 
