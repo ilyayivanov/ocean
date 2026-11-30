@@ -56,3 +56,5 @@ Gigabyte B760M DS3H DDR4, Socket LGA 1700, Intel B760, mATX, Ret
 # 10. Восстановление данных
 
 [Восстановление данных в TrueNAS](https://share.google/aimode/BaoJTpvAOWeugH85K)
+
+[WSL](https://share.google/aimode/ZuC6Vvbsyq6NalDaK)
