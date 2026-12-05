@@ -1,4 +1,4 @@
-# Полное руководство по развертыванию домашнего сервера на базе Proxmox VE, TrueNAS и Ubuntu Server (v20)
+# Полное руководство по развертыванию домашнего сервера на базе Proxmox VE, TrueNAS и Ubuntu Server (v22)
 
 Данная инструкция составлена с учетом следующей конфигурации оборудования:
 * **Процессор:** Intel Core i5-14400 (10 ядер / 16 потоков, LGA 1700, встроенная графика Intel UHD Graphics 730)
@@ -17,7 +17,7 @@
 2. **Виртуальная машина №1 (TrueNAS Community Edition / SCALE, ID 100):** выделяется 4 ядра CPU и 16 ГБ ОЗУ. Встроенный SATA-контроллер материнской платы пробрасывается напрямую в эту ВМ (PCI Passthrough), благодаря чему ZFS работает с жесткими дисками напрямую без посредников.
 3. **Виртуальная машина №2 (Ubuntu Server 24.04 LTS, ID 101):** выделяется 4 ядра CPU, 8 ГБ ОЗУ и 64 ГБ на SSD. Здесь работают Docker-контейнеры (включая `qBittorrent` для загрузки файлов) и сервисы маршрутизации.
 4. **LXC-контейнер №3 (Jellyfin Media & DLNA Server, ID 102):** выделяется 2–4 ядра CPU, 2 ГБ ОЗУ и 20 ГБ на SSD. Работает в непривилегированном режиме с безопасным пробросом встроенного видеоядра Intel UHD Graphics 730 (`/dev/dri`) для аппаратного транскодирования видео (Intel Quick Sync) и раздачи медиатеки (фильмы, сериалы, музыка) по DLNA и через клиенты Jellyfin.
-5. **Взаимодействие между компонентами:** Ubuntu и Proxmox монтируют изолированные вложенные ZFS-датасеты из TrueNAS (`media/download` и `media/collection`) по протоколу NFS через внутренний виртуальный коммутатор Proxmox на скорости 10–40 Гбит/с с разделением прав доступа по числовым `UID`/`GID`. Для управления медиатекой с ПК и мобильных устройств (Android / Total Commander) публикуется общая папка SMB (`media`) от имени администратора `media_admin` с совместимыми настройками шифрования (`Desired`).
+5. **Взаимодействие между компонентами:** Ubuntu и Proxmox монтируют единый ZFS-датасет `media` (`/mnt/tank/media`) из TrueNAS по протоколу NFS через внутренний виртуальный коммутатор Proxmox на скорости 10–40 Гбит/с с разграничением прав доступа по числовым `UID`/`GID` для двух учетных записей: `media_admin` (`rw`, владелец, `UID/GID=1000`) и `media_reader` (`ro`, группа чтения, `UID/GID=1001`). Для управления медиатекой с ПК и мобильных устройств (Android / Total Commander) публикуется общая папка SMB (`media`) от имени `media_admin` с совместимыми настройками шифрования (`Desired`).
 
 ---
 
@@ -165,35 +165,28 @@
       5. На вопрос об IPv6 (`Configure IPv6?`) ответьте **`n`**.
       6. Нажмите **`a`** (*Apply* / *Save*) для применения настроек и вернитесь в главное меню (`q`).
     * В главном консольном меню выберите пункт `2) Configure static routes` и задайте шлюз по умолчанию (`Default Route`) — IP-адрес вашего роутера (`192.168.89.1`).
-11. **Настройте сеть, пул, пользователей, изолированные датасеты и сетевые папки (NFS и SMB) в веб-интерфейсе TrueNAS (`http://192.168.89.202`):**
+11. **Настройте сеть, пул, пользователей, единый датасет `media` и сетевые папки (NFS и SMB) в веб-интерфейсе TrueNAS (`http://192.168.89.202`):**
     * **Укажите DNS-серверы и шлюз (чтобы избежать ошибки `Failed to sync TRUENAS catalog`):** перейдите в **Network** -> блок **Global Configuration** -> **Settings**. Укажите в поле **Nameserver 1** адрес роутера (`192.168.89.1`) или `8.8.8.8`, убедитесь, что в **IPv4 Default Gateway** прописан `192.168.89.1`, и нажмите **Save**. Также проверьте часовой пояс (`Europe/Moscow`) и актуальное время в **System** -> **General Settings** -> **Localization**.
     * **Создайте ZFS-пул:** перейдите в **Storage** -> **Create Pool** и создайте пул (например, `tank`) из жестких дисков WD Red Plus (*Mirror* для 2 дисков или *RAIDZ1* для 3–4 дисков).
-    * **Создайте локальные группы и пользователей с согласованными `UID` и `GID`:**
-      > **Важно об особенностях TrueNAS:** в веб-интерфейсе TrueNAS поле `GID` у уже созданной группы заблокировано от редактирования (*read-only*), а автоматический счётчик групп при создании пользователей может присвоить смещённые значения (например, `1001`, `1002`, `1003`). Поэтому **сначала создайте группы с точными `GID`**, а затем привяжите их к пользователям:
-      1. Перейдите в **Credentials** -> **Local Groups** -> **Add** и последовательно создайте три группы:
+    * **Создайте две локальные группы и двух пользователей с согласованными `UID` и `GID`:**
+      > **Важно об особенностях TrueNAS:** в веб-интерфейсе TrueNAS поле `GID` у уже созданной группы заблокировано от редактирования (*read-only*), а автоматический счётчик групп при создании пользователей может присвоить смещённые значения (например, `1001`, `1002`). Поэтому **сначала создайте группы с точными `GID`**, а затем привяжите их к пользователям:
+      1. Перейдите в **Credentials** -> **Local Groups** -> **Add** и последовательно создайте две группы:
          * `media_admin` с **GID = `1000`** *(если группа `1000` уже существует, например под именем вашего основного администратора `admin`, используйте её или задайте `UID/GID` в соответствии с ней)*.
-         * `media_downloader` с **GID = `1001`**.
-         * `media_collection_reader` с **GID = `1002`**.
-      2. Перейдите в **Credentials** -> **Local Users** -> **Add** и создайте трех пользователей, **сняв галочку `New Primary Group`** и выбрав созданные выше группы в поле **Primary Group**:
-         * **Администратор медиатеки (`media_admin`):** **UID = `1000`**, Primary Group = `media_admin` (`GID = 1000`). Совпадает с основным пользователем в Ubuntu (`UID=1000`), используется для управления и сортировки файлов, а также для подключения по SMB с ПК и телефона. Убедитесь, что для этого пользователя включена опция **Samba Authentication** и задан пароль.
-         * **Загрузчик торрентов (`media_downloader`):** **UID = `1001`**, Primary Group = `media_downloader` (`GID = 1001`). Используется только контейнером `qBittorrent` и не имеет доступа к другим датасетам.
-         * **Читатель коллекции (`media_collection_reader`):** **UID = `1002`**, Primary Group = `media_collection_reader` (`GID = 1002`). Используется для Jellyfin / DLNA-сервера (только чтение коллекции).
-      > **Важно о правах доступа по NFS:** протокол NFS в стандартной конфигурации проверяет права доступа исключительно по числовым идентификаторам (`UID` и `GID`), а не по текстовым именам. Поэтому монтировать нужно конкретные вложенные датасеты, а не общий родительский каталог.
-    * **Добавьте администратора в группу загрузчика (чтобы `media_admin` мог просматривать, переносить и удалять файлы из `download`):** перейдите в **Credentials** -> **Local Groups**, найдите группу `media_downloader` (`GID=1001`), нажмите **Members** (или значок редактирования) и добавьте в неё пользователя `media_admin` (`UID=1000`).
-    * **Создайте корневой и вложенные ZFS-датасеты и настройте права доступа:**
-      1. Перейдите в **Datasets**, создайте корневой датасет `media` (`/mnt/tank/media`). В его блоке **Permissions** -> **Edit** задайте владельца **User** = `media_admin` (`1000`), **Group** = `media_admin` (`1000`) и права доступа `755` (чтобы остальные пользователи могли проходить сквозь корневую директорию к своим вложенным датасетам).
-      2. Выберите датасет `media`, нажмите **Add Dataset** и создайте первый вложенный датасет **`download`** (`/mnt/tank/media/download`). Откройте его блок **Permissions** -> **Edit** и задайте:
-         * **User:** `media_downloader` (`1001`)
-         * **Group:** `media_downloader` (`1001`)
-         * **Access Mode:** `770` (полный доступ `rwx` для `qBittorrent` и администратора `media_admin`, входящего в группу `1001`; полный запрет `---` для всех остальных).
-      3. Выберите датасет `media`, нажмите **Add Dataset** и создайте второй вложенный датасет **`collection`** (`/mnt/tank/media/collection`). Откройте его блок **Permissions** -> **Edit** и задайте:
+         * `media_reader` с **GID = `1001`**.
+      2. Перейдите в **Credentials** -> **Local Users** -> **Add** и создайте двух пользователей, **сняв галочку `New Primary Group`** и выбрав созданные выше группы в поле **Primary Group**:
+         * **Администратор медиатеки (`media_admin`):** **UID = `1000`**, Primary Group = `media_admin` (`GID = 1000`). Совпадает с основным пользователем в Ubuntu (`UID=1000`), используется для полного доступа (`rw`) к датасету `media`: загрузки файлов через `qBittorrent`, управления и сортировки файлов, а также для подключения по SMB с ПК и телефона. Убедитесь, что для этого пользователя включена опция **Samba Authentication** и задан пароль.
+         * **Читатель медиатеки (`media_reader`):** **UID = `1001`**, Primary Group = `media_reader` (`GID = 1001`). Используется для Jellyfin / DLNA-сервера (доступ строго на чтение `ro`).
+      > **Важно о правах доступа по NFS:** протокол NFS в стандартной конфигурации проверяет права доступа исключительно по числовым идентификаторам (`UID` и `GID`), а не по текстовым именам.
+    * **Создайте единый ZFS-датасет `media` и настройте права доступа:**
+      1. Перейдите в **Datasets**, выберите пул `tank`, нажмите **Add Dataset** и создайте датасет **`media`** (`/mnt/tank/media`).
+      2. Откройте блок **Permissions** -> **Edit** для датасета `media` и задайте:
          * **User:** `media_admin` (`1000`)
-         * **Group:** `media_collection_reader` (`1002`)
-         * **Access Mode:** `755` (полный доступ `rwx` для администратора `1000`, права на чтение и открытие папок `r-x` для Jellyfin `1002` и системного процесса монтирования LXC на хосте Proxmox; запись и удаление для всех кроме `1000` полностью запрещены).
-         * Внутри `collection` создайте подкаталоги для разных типов контента (например, `Movies`, `Shows`, `Music`) от имени `media_admin`.
-    * **Настройте изолированные общие папки NFS (для Ubuntu и Proxmox):** перейдите в **Shares** -> **UNIX (NFS) Shares** -> **Add** и создайте две отдельные шары (не публикуя корневой `/mnt/tank/media`):
-      1. **Шара для загрузок:** *Path* = `/mnt/tank/media/download`, *Networks* = `192.168.89.0/24`.
-      2. **Шара для коллекции:** *Path* = `/mnt/tank/media/collection`, *Networks* = `192.168.89.0/24`. В расширенных настройках (*Advanced Options*) отметьте **Read Only** (гарантированная защита от записи на уровне протокола NFS).
+         * **Group:** `media_reader` (`1001`)
+         * **Access Mode:** `750` (полный доступ `rwx` для владельца `media_admin` с `UID=1000`, права на чтение и открытие папок `r-x` для группы `media_reader` с `GID=1001`, полный запрет `---` для всех остальных).
+      3. Внутри `/mnt/tank/media` создайте целевые подкаталоги для разных типов контента (например, `Movies`, `Shows`, `Music`) от имени `media_admin` (по SMB или через консоль), чтобы при добавлении торрентов сразу выбирать нужную папку назначения.
+    * **Настройте общую папку NFS для датасета `media` (для Ubuntu и Proxmox):** перейдите в **Shares** -> **UNIX (NFS) Shares** -> **Add** и создайте шару:
+      * **Path:** `/mnt/tank/media`
+      * **Networks:** `192.168.89.0/24`
       * Включите службу NFS при запросе.
     * **Настройте общую папку SMB (для управления файлами с ПК и Android-смартфонов):**
       1. Перейдите в **Shares** -> **Windows (SMB) Shares** -> **Add**, укажите *Path* = `/mnt/tank/media`, *Name* = `media`, *Purpose* = `Default share parameters` и нажмите **Save** (включите службу SMB при запросе).
@@ -281,13 +274,13 @@
 
 1. **Нажмите `Create VM`** в правом верхнем углу Proxmox.
 2. **Вкладка General:** *Node:* `ocean`, *VM ID:* `101`, *Name:* `ubuntu-docker`, включите **Start at boot** и задайте *Start/Shutdown order* = `2` (чтобы Ubuntu стартовала после поднятия хранилища TrueNAS).
-3. **Вкладка OS:** Выберите ISO-образ **Ubuntu Server 24.04**.
+3. **Вкладка OS:** Выберите загруженный ISO-образ **Ubuntu Server 24.04**.
 4. **Вкладка System:** Оставьте по умолчанию (`i440fx`, `Default (SeaBIOS)`), включите **QEMU Agent**.
 5. **Вкладка Disks:** *Storage:* `local-lvm`, *Disk size:* `64 GiB`, поставьте галочку **Discard**.
 6. **Вкладка CPU:** *Cores:* `4`, *Type:* **host**.
 7. **Вкладка Memory:** *Memory:* `8192` (8 ГБ).
 8. **Вкладка Network:** *Model:* `VirtIO`.
-9. **Установите Ubuntu.** Запустите ВМ, при установке задайте статический IP (`192.168.89.203/24`) и обязательно отметьте **Install OpenSSH server**. Первый созданный при установке пользователь автоматически получит `UID=1000` и `GID=1000` (проверить можно командой `id` после входа). После перезагрузки подключитесь к серверу по SSH:
+9. **Установите Ubuntu.** Запустите ВМ, при установке задайте статический IP (`192.168.89.203/24`) и обязательно отметьте **Install OpenSSH server**. Первый созданный при установке пользователь автоматически получит `UID=1000` и `GID=1000` (совпадает с `media_admin`, проверить можно командой `id` после входа). После перезагрузки подключитесь к серверу по SSH:
    ```bash
    ssh имя_пользователя@192.168.89.203
    ```
@@ -325,7 +318,7 @@
 
 ---
 
-## Этап 7. Подключение изолированных папок NAS и запуск qBittorrent в Ubuntu
+## Этап 7. Подключение датасета `media` и запуск qBittorrent в Ubuntu
 
 Выполните команды в терминале Ubuntu:
 
@@ -337,37 +330,30 @@
    sudo usermod -aG docker $USER
    ```
 
-2. **Синхронизируйте группы доступа в Ubuntu с TrueNAS (чтобы ваш пользователь `UID=1000` мог открывать папку `download` по SSH):**
+2. **Синхронизируйте группу чтения в Ubuntu с TrueNAS (чтобы при необходимости проверять права `media_reader`):**
    ```bash
-   sudo groupadd -g 1001 media_downloader
-   sudo groupadd -g 1002 media_collection_reader
-   sudo usermod -aG media_downloader $USER
+   sudo groupadd -g 1001 media_reader
    ```
-   Перезайдите в SSH-сессию, чтобы применились права групп `docker` и `media_downloader` (проверить можно командой `id`).
+   Перезайдите в SSH-сессию, чтобы применились права группы `docker` (проверить можно командой `id` — ваш основной пользователь должен иметь `uid=1000` и `gid=1000`).
 
-3. **Настройте автоматическое монтирование изолированных датасетов TrueNAS по требованию (`automount`):**
-   Создайте локальные точки монтирования и добавьте оба вложенных датасета в `/etc/fstab` (корневой `/mnt/nas/media` не монтируется):
+3. **Настройте автоматическое монтирование датасета `media` из TrueNAS по требованию (`automount`):**
+   Создайте локальную точку монтирования `/mnt/nas/media` и добавьте датасет в `/etc/fstab`:
    ```bash
-   sudo mkdir -p /mnt/nas/media/download /mnt/nas/media/collection
-   cat << 'EOF' | sudo tee -a /etc/fstab
-   192.168.89.202:/mnt/tank/media/download /mnt/nas/media/download nfs defaults,_netdev,x-systemd.automount,x-systemd.idle-timeout=60 0 0
-   192.168.89.202:/mnt/tank/media/collection /mnt/nas/media/collection nfs ro,defaults,_netdev,x-systemd.automount,x-systemd.idle-timeout=60 0 0
-   EOF
+   sudo mkdir -p /mnt/nas/media
+   echo "192.168.89.202:/mnt/tank/media /mnt/nas/media nfs defaults,_netdev,x-systemd.automount,x-systemd.idle-timeout=60 0 0" | sudo tee -a /etc/fstab
    sudo systemctl daemon-reload
-   sudo systemctl restart mnt-nas-media-download.automount mnt-nas-media-collection.automount
+   sudo systemctl restart mnt-nas-media.automount
    ```
-   **Проверьте работу авто-монтирования:** обратитесь к обеим директориям и сразу проверьте список смонтированных разделов:
+   **Проверьте работу авто-монтирования:** обратитесь к директории и сразу проверьте список смонтированных разделов:
    ```bash
-   ls -la /mnt/nas/media/download /mnt/nas/media/collection
+   ls -la /mnt/nas/media
    df -h
    ```
-   *(Примечание 1: опция `x-systemd.automount` не держит сетевые папки подключенными в простое — система автоматически монтирует их в момент обращения и отключает через 60 секунд бездействия. Поэтому в спокойном состоянии `df -h` их не показывает — это нормальное поведение).*
-   *(Примечание 2: флаг `ro` во второй строке дополнительно монтирует `collection` в режиме «только чтение» на стороне Ubuntu).*
+   *(Примечание: опция `x-systemd.automount` не держит сетевую папку подключенной в простое — система автоматически монтирует её в момент обращения и отключает через 60 секунд бездействия. Поэтому в спокойном состоянии `df -h` её не показывает — это нормальное поведение).*
 
-4. **Подготовьте локальные каталоги на SSD для Docker-контейнеров и назначьте права для `UID=1001`:**
+4. **Подготовьте локальные каталоги на SSD для Docker-контейнеров (владельцем останется ваш основной пользователь `UID=1000`, `GID=1000`):**
    ```bash
    mkdir -p ~/docker/torrent/temp ~/docker/qbittorrent
-   sudo chown -R 1001:1001 ~/docker/qbittorrent ~/docker/torrent/temp
    cd ~/docker
    ```
 
@@ -375,7 +361,7 @@
    ```bash
    nano docker-compose.yml
    ```
-   Вставьте конфигурацию для запуска `qBittorrent` от имени изолированного пользователя `media_downloader` (`PUID=1001`, `PGID=1001`) с доступом исключительно к `/mnt/nas/media/download`. Переменная `UMASK=002` задает права `775` для создаваемых папок и `664` для файлов, чтобы пользователь `media_admin` (входящий в группу `1001`) мог свободно переносить и удалять скачанные раздачи по сети. Для корректной работы с динамическим монтированием `x-systemd.automount` сетевая директория подключается через `bind` с распространением монтирования `propagation: rshared`:
+   Вставьте конфигурацию для запуска `qBittorrent` от имени `media_admin` (`PUID=1000`, `PGID=1000`) с полным доступом (`rw`) к единому датасету `/mnt/nas/media` (внутри контейнера монтируется в `/media`). Переменная `UMASK=027` задает права `750` для создаваемых папок и `640` для файлов, чтобы пользователь `media_admin` (`UID=1000`) имел полный доступ на чтение и запись, а пользователь `media_reader` (`GID=1001`, Jellyfin) — доступ строго на чтение:
    ```yaml
    services:
      qbittorrent:
@@ -386,9 +372,9 @@
          - 6881:6881
          - 6881:6881/udp
        environment:
-         - PUID=1001
-         - PGID=1001
-         - UMASK=002
+         - PUID=1000
+         - PGID=1000
+         - UMASK=027
          - TZ=Europe/Moscow
          - WEBUI_PORT=8080
          - TORRENTING_PORT=6881
@@ -396,8 +382,8 @@
          - ./qbittorrent:/config
          - ./torrent/temp:/temp # Буфер активных закачек на SSD
          - type: bind
-           source: /mnt/nas/media/download
-           target: /download # Готовые файлы в датасете download (UID 1001)
+           source: /mnt/nas/media
+           target: /media # Единый датасет media (UID 1000)
            bind:
              propagation: rshared
        restart: unless-stopped
@@ -406,16 +392,16 @@
 6. **Запустите контейнер, проверьте права доступа и узнайте временный пароль qBittorrent:**
    ```bash
    docker compose up -d
-   docker exec -u 1001:1001 qbittorrent ls -la /download
+   docker exec -u 1000:1000 qbittorrent ls -la /media
    docker logs qbittorrent
    ```
-   *(Примечание 1: проверять каталог `/download` внутри контейнера необходимо строго с флагом `-u 1001:1001`. По умолчанию `docker exec` запускается от имени `root` (`UID=0`), который из-за защиты NFS `Root Squash` преобразуется на сервере TrueNAS в анонимного пользователя `nobody` и получает ожидаемый отказ `Permission denied`, так как датасет защищен правами `770`).*
-   *(Примечание 2: если в папку `/download` ранее уже были загружены файлы без `UMASK=002`, выдать группе права на их изменение и удаление можно командой `docker exec -u 1001:1001 qbittorrent chmod -R g+rwX /download`).*
+   *(Примечание 1: проверять каталог `/media` внутри контейнера необходимо строго с флагом `-u 1000:1000`. По умолчанию `docker exec` запускается от имени `root` (`UID=0`), который из-за защиты NFS `Root Squash` преобразуется на сервере TrueNAS в анонимного пользователя `nobody` и получает ожидаемый отказ `Permission denied`, так как датасет защищен правами `750`).*
+   *(Примечание 2: если в папке `/media` ранее уже были созданы файлы с другими правами, обновить их для чтения группой `1001` можно командой `docker exec -u 1000:1000 qbittorrent chmod -R u=rwX,g=rX,o= /media`).*
 
 7. **Настройте пути в веб-интерфейсе qBittorrent (`http://192.168.89.203:8080`):**
    * Откройте *Options* -> *Downloads*.
-   * *Default Save Path:* `/download`
-   * Включите *Keep incomplete torrent in:* `/temp` (чтобы случайная запись кусков во время скачивания шла на быстрый SSD, а на жесткие диски TrueNAS переносился уже готовый файл).
+   * *Default Save Path:* `/media` (при добавлении каждого торрента вы сможете сразу выбирать нужную целевую папку внутри `/media`, например `/media/Movies`, `/media/Shows` или `/media/Music`).
+   * Включите *Keep incomplete torrent in:* `/temp` (чтобы случайная запись кусков во время скачивания шла на быстрый SSD, а в целевую папку на жестких дисках TrueNAS переносился уже готовый файл).
 
 ---
 
@@ -433,25 +419,25 @@
    ```
    В выводе должны присутствовать устройства `card0` (или `card1`) и `renderD128`.
 
-2. **Установите `nfs-common` на хосте Proxmox (если не установлен) и создайте точку монтирования коллекции:**
+2. **Установите `nfs-common` на хосте Proxmox (если не установлен) и создайте точку монтирования датасета `media`:**
    ```bash
    apt update && apt install -y nfs-common
-   mkdir -p /mnt/nas/media/collection
+   mkdir -p /mnt/nas/media
    ```
 
-3. **Настройте авто-монтирование датасета `collection` в режиме «только чтение» (`ro`):**
+3. **Настройте авто-монтирование датасета `media` в режиме «только чтение» (`ro`):**
    Добавьте строку в `/etc/fstab` хоста Proxmox:
    ```bash
-   echo "192.168.89.202:/mnt/tank/media/collection /mnt/nas/media/collection nfs ro,defaults,_netdev,x-systemd.automount,x-systemd.idle-timeout=60 0 0" >> /etc/fstab
+   echo "192.168.89.202:/mnt/tank/media /mnt/nas/media nfs ro,defaults,_netdev,x-systemd.automount,x-systemd.idle-timeout=60 0 0" >> /etc/fstab
    systemctl daemon-reload
-   systemctl restart mnt-nas-media-collection.automount
+   systemctl restart mnt-nas-media.automount
    ```
-   Проверьте доступность файлов как от имени хоста, так и от имени `UID/GID 1002` (через утилиту `setpriv`):
+   Проверьте доступность файлов как от имени хоста, так и от имени `UID/GID 1001` (`media_reader`, через утилиту `setpriv`):
    ```bash
-   ls -la /mnt/nas/media/collection
-   setpriv --reuid=1002 --regid=1002 --clear-groups ls -la /mnt/nas/media/collection
+   ls -la /mnt/nas/media
+   setpriv --reuid=1001 --regid=1001 --clear-groups ls -la /mnt/nas/media
    ```
-   *(Примечание: обе команды должны открывать каталог без ошибки `Permission denied`, так как на Этапе 4 для датасета `collection` заданы права `755` — это необходимо для корректной работы подготовительного скрипта `lxc-pve-prestart-hook`, выполняемого от имени `root` хоста).*
+   *(Примечание: обе команды должны открывать каталог без ошибки `Permission denied`, так как на Этапе 4 для датасета `media` заданы права `750` с группой `1001` (`r-x`), а подготовительный скрипт `lxc-pve-prestart-hook` выполняется от имени `root` хоста).*
 
 ---
 
@@ -483,9 +469,9 @@
 
 ---
 
-### Шаг 3. Проброс видеоядра Intel (`/dev/dri`) и папки `collection` в LXC 102
+### Шаг 3. Проброс видеоядра Intel (`/dev/dri`) и датасета `media` в LXC 102
 
-В непривилегированном LXC-контейнере ID пользователей внутри контейнера смещены на `100000` относительно хоста (например, внутренний `UID 1002` соответствует `UID 101002` на хосте Proxmox). Чтобы Jellyfin мог корректно работать с правами из TrueNAS (`UID/GID 1002`) и обращаться к видеокарте (`/dev/dri`), настроим маппинг ID.
+В непривилегированном LXC-контейнере ID пользователей внутри контейнера смещены на `100000` относительно хоста (например, внутренний `UID 1001` соответствует `UID 101001` на хосте Proxmox). Чтобы Jellyfin мог корректно работать с правами из TrueNAS (`UID/GID 1001` — `media_reader`) и обращаться к видеокарте (`/dev/dri`), настроим маппинг ID.
 
 1. **Узнайте GID групп `video` и `render` на хосте Proxmox (`ocean` -> `Shell`):**
    ```bash
@@ -503,23 +489,23 @@
    dev0: /dev/dri/card0,gid=44
    dev1: /dev/dri/renderD128,gid=104
 
-   # Монтирование медиатеки из TrueNAS в режиме Read-Only
-   mp0: /mnt/nas/media/collection,mp=/media,ro=1
+   # Монтирование датасета media из TrueNAS в режиме Read-Only
+   mp0: /mnt/nas/media,mp=/media,ro=1
 
-   # Сопоставление UID/GID 1002 (media_collection_reader) 1-в-1 между хостом и контейнером
-   lxc.idmap: u 0 100000 1002
-   lxc.idmap: g 0 100000 1002
-   lxc.idmap: u 1002 1002 1
-   lxc.idmap: g 1002 1002 1
-   lxc.idmap: u 1003 101003 64533
-   lxc.idmap: g 1003 101003 64533
+   # Сопоставление UID/GID 1001 (media_reader) 1-в-1 между хостом и контейнером
+   lxc.idmap: u 0 100000 1001
+   lxc.idmap: g 0 100000 1001
+   lxc.idmap: u 1001 1001 1
+   lxc.idmap: g 1001 1001 1
+   lxc.idmap: u 1002 101002 64534
+   lxc.idmap: g 1002 101002 64534
    ```
    *(Примечание: если в `/dev/dri` на шаге 1 у вас отображался `card1` вместо `card0`, укажите `dev0: /dev/dri/card1,gid=44`).*
 
-3. **Разрешите хосту Proxmox использовать `UID/GID 1002` в пространстве имен контейнеров:**
+3. **Разрешите хосту Proxmox использовать `UID/GID 1001` в пространстве имен контейнеров:**
    ```bash
-   echo "root:1002:1" >> /etc/subuid
-   echo "root:1002:1" >> /etc/subgid
+   echo "root:1001:1" >> /etc/subuid
+   echo "root:1001:1" >> /etc/subgid
    ```
 
 ---
@@ -529,10 +515,10 @@
 1. **Запустите контейнер `102 (jellyfin)` и откройте его `Console`** (вход: логин `root` и пароль, заданный при создании).
    *(Примечание: если при запуске возникнет ошибка `pre-start hook`, проверить точную причину можно командой `pct start 102 --debug` в консоли хоста Proxmox).*
 
-2. **Создайте пользователя `media_collection_reader` (`UID=1002`, `GID=1002`) внутри контейнера:**
+2. **Создайте пользователя `media_reader` (`UID=1001`, `GID=1001`) внутри контейнера:**
    ```bash
-   groupadd -g 1002 media_collection_reader
-   useradd -u 1002 -g 1002 -s /usr/sbin/nologin -M media_collection_reader
+   groupadd -g 1001 media_reader
+   useradd -u 1001 -g 1001 -s /usr/sbin/nologin -M media_reader
    ```
 
 3. **Установите Jellyfin из официального репозитория и драйверы Intel Media Driver (для поддержки 14-го поколения CPU):**
@@ -541,30 +527,30 @@
    curl -fsSL https://repo.jellyfin.org/install-debuntu.sh | bash
    ```
 
-4. **Переведите службу Jellyfin на работу от имени `UID=1002` (`media_collection_reader`) и дайте доступ к видеокарте:**
-   * Добавьте пользователя `media_collection_reader` в группы `video` и `render`:
+4. **Переведите службу Jellyfin на работу от имени `UID=1001` (`media_reader`) и дайте доступ к видеокарте:**
+   * Добавьте пользователя `media_reader` в группы `video` и `render`:
      ```bash
-     usermod -aG video,render media_collection_reader
+     usermod -aG video,render media_reader
      ```
    * Переопределите пользователя запуска службы через `systemd` и передайте права на каталоги данных и кэша Jellyfin:
      ```bash
      mkdir -p /etc/systemd/system/jellyfin.service.d
      cat << 'EOF' > /etc/systemd/system/jellyfin.service.d/override.conf
      [Service]
-     User=media_collection_reader
-     Group=media_collection_reader
+     User=media_reader
+     Group=media_reader
      EOF
 
-     chown -R 1002:1002 /var/lib/jellyfin /var/cache/jellyfin /var/log/jellyfin /etc/jellyfin
+     chown -R 1001:1001 /var/lib/jellyfin /var/cache/jellyfin /var/log/jellyfin /etc/jellyfin
      systemctl daemon-reload
      systemctl restart jellyfin
      ```
 
 5. **Проверьте доступность видеоускорителя и медиатеки внутри контейнера:**
    ```bash
-   su -s /bin/bash media_collection_reader -c "vainfo && ls -la /media"
+   su -s /bin/bash media_reader -c "vainfo && ls -la /media"
    ```
-   Команда `vainfo` должна вывести список поддерживаемых аппаратных кодеков Intel Quick Sync (`VAProfileH264Main`, `VAProfileHEVCMain10`, `VAProfileAV1Profile0` и др.), а `ls -la /media` — содержимое вашей папки `collection` из TrueNAS.
+   Команда `vainfo` должна вывести список поддерживаемых аппаратных кодеков Intel Quick Sync (`VAProfileH264Main`, `VAProfileHEVCMain10`, `VAProfileAV1Profile0` и др.), а `ls -la /media` — содержимое вашего датасета `media` из TrueNAS.
 
 6. **Завершите настройку в веб-интерфейсе Jellyfin (`http://192.168.89.204:8096`):**
    * Пройдите мастер первичной настройки, создайте учетную запись администратора и добавьте библиотеки, указав пути внутри `/media` (например, `/media/Movies` с типом *Фильмы*, `/media/Shows` с типом *Сериалы* и `/media/Music` с типом *Музыка*).
@@ -839,7 +825,7 @@
 ### Итоговый порядок действий при отключении и возврате электричества
 
 1. **0:00** — Пропадает электричество, ИБП переходит на батарею (`OB`).
-2. **2:00** — Ubuntu Server (`VM 101`) корректно останавливает Docker-контейнеры, отмонтирует папки TrueNAS по NFS и выключается.
+2. **2:00** — Ubuntu Server (`VM 101`) корректно останавливает Docker-контейнеры, отмонтирует папку TrueNAS по NFS и выключается.
 3. **4:00** — TrueNAS (`VM 100`) останавливает службы, сбрасывает кэш ZFS на диски, экспортирует пул `tank` и выключается.
 4. **Сценарий А (электричество вернулось до разряда ИБП до 30%):** Proxmox VE фиксирует переход на сеть (`ONLINE`), выдерживает паузу 10 секунд, запускает TrueNAS (`VM 100`), ждет 30 секунд и запускает Ubuntu (`VM 101`) и Jellyfin (`LXC 102`).
 5. **Сценарий Б (длительное отключение, заряд ИБП < 30% или остаток < 5 минут):** Proxmox VE корректно останавливает контейнер Jellyfin (`LXC 102`), отправляет команду на полное завершение работы, выключается сам и отключает подачу питания на розетки ИБП. После восстановления электропитания BIOS материнской платы (`AC BACK: Always On`) автоматически включает сервер, Proxmox загружается и запускает ВМ и контейнеры согласно порядку `Start/Shutdown order` (`1` -> `2`).

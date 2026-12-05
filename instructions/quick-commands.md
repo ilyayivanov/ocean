@@ -36,3 +36,9 @@ pv /mnt/nas/backup/ST4000VN008-2DR166/disk_sdb2.img | zstd -T0 -3 -o /mnt/sphere
 ```bash
 ddrescue -d -r0 -n -b 4096 /dev/sdc2 /mnt/nas/backup/WD10EALX-609BA0/disk_sdc2.img /mnt/nas/backup/WD10EALX-609BA0/disk_sdc2.map
 ```
+
+# Просмотр всех примонтированных дисков и сетевых папок
+
+```bash
+findmnt --real
+```
