@@ -42,3 +42,8 @@ ddrescue -d -r0 -n -b 4096 /dev/sdc2 /mnt/nas/backup/WD10EALX-609BA0/disk_sdc2.i
 ```bash
 findmnt --real
 ```
+# Распаковка архива
+
+```bash
+sudo -v && pv -pterb /mnt/sphere_02/backup/ST4000VN008-2DR166/disk_sdb2.img.zst | sudo -u \#1100 -g \#1101 zstd -d -T0 --no-progress -o /mnt/nas/archive/st_img/disk_sdb2.img
+```

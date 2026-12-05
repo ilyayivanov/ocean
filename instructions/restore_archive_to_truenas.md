@@ -83,7 +83,7 @@
    * **Вариант Б (если образ больше свободного места на SSD — распаковка во временную папку в датасете TrueNAS от имени `UID=1100`):**
      ```bash
      sudo -u \#1100 -g \#1101 mkdir -p /mnt/nas/archive/tmp_img
-     sudo pv /mnt/usb/путь_к_файлу/имя_архива.img.zst | sudo -u \#1100 -g \#1101 zstd -d -T0 -o /mnt/nas/archive/tmp_img/disk.img
+     sudo -v && pv -pterb /mnt/usb/путь_к_файлу/имя_архива.img.zst | sudo -u \#1100 -g \#1101 zstd -d -T0 --no-progress -o /mnt/nas/archive/tmp_img/disk.img
      ```
    *(Примечание: если вместо `pv` достаточно базового счетчика мегабайт самого `zstd`, используйте команду `sudo zstd -d -T0 --progress /mnt/usb/путь_к_файлу/имя_архива.img.zst -o /tmp/disk.img`).*
 
