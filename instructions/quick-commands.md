@@ -53,3 +53,9 @@ sudo -v && pv -pterb /mnt/sphere_02/backup/ST4000VN008-2DR166/disk_sdb2.img.zst 
 ```bash
 udisksctl power-off -b /dev/sdX
 ```
+
+# SMART test
+
+```bash
+sudo smartctl -x /dev/sdX
+```
