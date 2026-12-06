@@ -58,3 +58,7 @@ Gigabyte B760M DS3H DDR4, Socket LGA 1700, Intel B760, mATX, Ret
 [Восстановление данных в TrueNAS](https://share.google/aimode/BaoJTpvAOWeugH85K)
 
 [WSL](https://share.google/aimode/ZuC6Vvbsyq6NalDaK)
+
+# archive
+
+Добавь в инструкцию создание пула safe на отдельном HDD с датасетом archive. Владелец датасета - archive_admin (uid=1100, gid=1100), archive_reader (uid=1101, gid=1101). archive должен быть расшарен по NFS и SMB. Сгенерируй обновленный md файл.
