@@ -47,3 +47,9 @@ findmnt --real
 ```bash
 sudo -v && pv -pterb /mnt/sphere_02/backup/ST4000VN008-2DR166/disk_sdb2.img.zst | sudo -u \#1100 -g \#1101 zstd -d -T0 --no-progress -o /mnt/nas/archive/st_img/disk_sdb2.img
 ```
+
+# Безопасное отключение HDD
+
+```bash
+udisksctl power-off -b /dev/sdX
+```
