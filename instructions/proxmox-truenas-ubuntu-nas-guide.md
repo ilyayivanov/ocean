@@ -374,7 +374,7 @@
        environment:
          - PUID=1000
          - PGID=1000
-         - UMASK=027
+         - UMASK=022
          - TZ=Europe/Moscow
          - WEBUI_PORT=8080
          - TORRENTING_PORT=6881
