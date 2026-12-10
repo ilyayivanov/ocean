@@ -65,3 +65,11 @@ sudo smartctl -x /dev/sdX
 ```bash
 rsync -ahP --info=progress2 disk.img /mnt/usb_hdd/backup/WD10EALX-609BA0/
 ```
+
+# Копирование содержимого диска из образа
+
+```bash
+sudo mount -t ntfs3 -o loop,ro /mnt/usb_hdd/backup/WD10EALX-609BA0/disk.img /mnt/wd_desktop_hdd_img/
+tar -C /mnt/old_disk -cf - . | pv | tar -C /mnt/nas/media/wdrst --no-same-owner --no-same-permissions -xf -
+chmod -R u=rwX,g=rX,o= /mnt/nas/media/wdrst
+```
