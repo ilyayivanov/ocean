@@ -59,3 +59,9 @@ udisksctl power-off -b /dev/sdX
 ```bash
 sudo smartctl -x /dev/sdX
 ```
+
+# Копирование большого файла с указанием прогресса
+
+```bash
+rsync -ahP --info=progress2 disk.img /mnt/usb_hdd/backup/WD10EALX-609BA0/
+```
