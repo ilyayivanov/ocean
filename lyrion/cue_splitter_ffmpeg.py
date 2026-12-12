@@ -10,7 +10,9 @@ from datetime import datetime
 from pathlib import Path
 
 SUPPORTED_AUDIO_EXTS = {".flac", ".ape", ".wv", ".wav"}
+BACKUP_SUFFIXES = tuple(f"{ext}.backup" for ext in (*SUPPORTED_AUDIO_EXTS, ".cue"))
 MAX_FILENAME_LENGTH = 120
+TRACK_FILENAME_RE = re.compile(r"^\d{2}\s+-\s+.+\.flac$", re.IGNORECASE)
 
 
 @dataclass
@@ -201,6 +203,80 @@ def select_cue_file(cue_files: list[Path], audio_file: Path) -> Path | None:
     return None
 
 
+def has_split_tracks(directory: Path) -> bool:
+    """Проверяет наличие в директории нарезанных треков формата '01 - Название.flac'."""
+    for entry in directory.iterdir():
+        if entry.is_file() and TRACK_FILENAME_RE.match(entry.name):
+            return True
+    return False
+
+
+def clean_backups(target_dir: Path, success_log: Path, error_log: Path, dry_run: bool = False):
+    """Рекурсивно удаляет бэкапы аудио и CUE только если в папке есть нарезанные треки."""
+    dirs_with_backups: dict[Path, list[Path]] = {}
+    for root, _, files in os.walk(target_dir):
+        root_path = Path(root)
+        backups = [
+            root_path / f for f in files
+            if f.lower().endswith(BACKUP_SUFFIXES)
+        ]
+        if backups:
+            dirs_with_backups[root_path] = sorted(backups)
+
+    if not dirs_with_backups:
+        print(f"Файлы бэкапов ({', '.join(f'*{s}' for s in BACKUP_SUFFIXES)}) не найдены.")
+        return
+
+    deleted_count = 0
+    skipped_count = 0
+    error_count = 0
+
+    for directory in sorted(dirs_with_backups.keys()):
+        backups = dirs_with_backups[directory]
+
+        if not has_split_tracks(directory):
+            msg = (
+                f"{directory} | Пропущено удаление бэкапов ({len(backups)} шт.): "
+                f"в папке не найдены нарезанные треки ('01 - *.flac')."
+            )
+            if dry_run:
+                print(f"[DRY-RUN][ПРОПУСК] {msg}")
+            else:
+                print(f"  -> ПРОПУСК: {msg}")
+                log_message(error_log, msg)
+            skipped_count += len(backups)
+            continue
+
+        for backup_path in backups:
+            if dry_run:
+                print(f"[DRY-RUN][БУДЕТ УДАЛЕНО] {backup_path}")
+                deleted_count += 1
+                continue
+
+            try:
+                backup_path.unlink()
+                msg = f"Удален бэкап: {backup_path}"
+                print(f"  -> {msg}")
+                log_message(success_log, msg)
+                deleted_count += 1
+            except Exception as e:
+                msg = f"Ошибка удаления бэкапа {backup_path}: {e}"
+                print(f"  -> ОШИБКА: {msg}")
+                log_message(error_log, msg)
+                error_count += 1
+
+    if dry_run:
+        print(
+            f"\nПроверка завершена. Будет удалено: {deleted_count}, "
+            f"пропущено (нет нарезанных треков): {skipped_count}."
+        )
+    else:
+        print(
+            f"\nОчистка завершена. Удалено: {deleted_count}, "
+            f"пропущено: {skipped_count}, ошибок: {error_count}."
+        )
+
+
 def process_directory(
     directory: Path,
     cue_files: list[Path],
@@ -369,7 +445,12 @@ def main():
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Пробный запуск: проверка папок, парсинг CUE и кодировок без изменения файлов",
+        help="Пробный запуск: проверка без изменения или удаления файлов",
+    )
+    parser.add_argument(
+        "--clean-backups",
+        action="store_true",
+        help="Режим очистки: удаление бэкапов (*.flac.backup, *.cue.backup и т.д.) при наличии нарезанных треков",
     )
     args = parser.parse_args()
 
@@ -381,11 +462,29 @@ def main():
         sys.exit(1)
 
     if not args.dry_run:
-        check_dependencies()
+        if not args.clean_backups:
+            check_dependencies()
         log_dir.mkdir(parents=True, exist_ok=True)
 
     success_log = log_dir / "cue_split_success.log"
     error_log = log_dir / "cue_split_error.log"
+
+    if args.clean_backups:
+        if args.dry_run:
+            print("=== РЕЖИМ ПРОБНОЙ ОЧИСТКИ БЭКАПОВ (DRY-RUN) ===")
+            print(f"Сканируемая директория: {target_dir}\n")
+        else:
+            print(f"Старт очистки бэкапов ({', '.join(f'*{s}' for s in BACKUP_SUFFIXES)}): {target_dir}")
+            print(f"Лог успехов: {success_log}")
+            print(f"Лог ошибок:  {error_log}\n")
+
+        clean_backups(
+            target_dir=target_dir,
+            success_log=success_log,
+            error_log=error_log,
+            dry_run=args.dry_run,
+        )
+        return
 
     if args.dry_run:
         print("=== РЕЖИМ ПРОБНОГО ЗАПУСКА (DRY-RUN) ===")
