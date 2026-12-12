@@ -137,9 +137,9 @@ $set(_track_title,$rreplace(%_track_title%,[\\/:*?"<>|],_))
 
 ```text
 $noop(--- Если заполнено поле WORK и TITLE начинается с него, оставляем в TITLE только название части ---)
-$if($and(%work%,%title%),
-    $set(_work_escaped,$rreplace(%work%,\([\\^$.|?*+\(\)\[\]{}]\),\\$1))
-    $set(title,$rreplace(%title%,^%_work_escaped%[:\s\-–—]+,))
+$if($and(%work%,%title%,$startswith(%title%,%work%)),
+    $set(_part,$substr(%title%,$len(%work%)))
+    $set(title,$rreplace(%_part%,^[:\\s\\-–—]+,))
 )
 
 $noop(--- Передаем сортировку композитора и дирижера для корректного алфавитного списка в LMS ---)
