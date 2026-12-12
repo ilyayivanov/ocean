@@ -1,22 +1,37 @@
 #!/usr/bin/env python3
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
+SUPPORTED_AUDIO_EXTS = {".flac", ".ape"}
+
 
 def check_dependencies():
-    """Проверяет наличие необходимых системных утилит."""
-    for tool in ("shnsplit", "cuetag"):
-        if shutil.which(tool) is None:
-            print(
-                f"Ошибка: утилита '{tool}' не найдена. "
-                "Установите пакеты: sudo apt install -y cuetools shntool flac"
-            )
-            sys.exit(1)
+    """Проверяет наличие необходимых системных утилит (включая mac безальтернативно)."""
+    required_tools = {
+        "shnsplit": "shntool",
+        "cuetag": "cuetools",
+        "flac": "flac",
+        "mac": "monkeys-audio (mac)",
+    }
+
+    missing = [
+        f"{tool} (пакет {pkg})"
+        for tool, pkg in required_tools.items()
+        if shutil.which(tool) is None
+    ]
+
+    if missing:
+        print("Ошибка: не найдены обязательные системные утилиты:")
+        for item in missing:
+            print(f"  - {item}")
+        print("\nУстановите недостающие компоненты перед запуском скрипта.")
+        sys.exit(1)
 
 
 def log_message(log_path: Path, message: str):
@@ -43,6 +58,49 @@ def read_cue_utf8(original_cue: Path) -> tuple[str, str]:
     return text, detected_encoding
 
 
+def select_cue_file(cue_files: list[Path], audio_file: Path) -> Path | None:
+    """
+    Выбирает подходящий .cue файл, если их несколько (например, album.ape.cue и album.wav.cue).
+    """
+    if len(cue_files) == 1:
+        return cue_files[0]
+
+    target_name_lower = audio_file.name.lower()
+    target_ext_lower = audio_file.suffix.lower()  # '.ape' или '.flac'
+
+    # 1. Проверка содержимого CUE (директива FILE "filename.ape" WAVE)
+    exact_content_matches = []
+    ext_content_matches = []
+
+    for cue in cue_files:
+        try:
+            text, _ = read_cue_utf8(cue)
+            referenced_files = re.findall(r'FILE\s+"([^"]+)"', text, flags=re.IGNORECASE)
+            for ref in referenced_files:
+                ref_lower = Path(ref).name.lower()
+                if ref_lower == target_name_lower:
+                    exact_content_matches.append(cue)
+                    break
+                if ref_lower.endswith(target_ext_lower):
+                    ext_content_matches.append(cue)
+                    break
+        except Exception:
+            continue
+
+    if len(exact_content_matches) == 1:
+        return exact_content_matches[0]
+    if len(ext_content_matches) == 1:
+        return ext_content_matches[0]
+
+    # 2. Проверка по двойному расширению в имени файла (например, Album.ape.cue)
+    suffix_pattern = f"{target_ext_lower}.cue"
+    name_matches = [c for c in cue_files if c.name.lower().endswith(suffix_pattern)]
+    if len(name_matches) == 1:
+        return name_matches[0]
+
+    return None
+
+
 def process_directory(
     directory: Path,
     cue_files: list[Path],
@@ -51,37 +109,50 @@ def process_directory(
     dry_run: bool = False,
 ):
     """Обрабатывает или симулирует обработку одной директории с .cue файлами."""
-    flac_files = [
+    audio_files = [
         f for f in directory.iterdir()
-        if f.is_file() and f.suffix.lower() == ".flac"
+        if f.is_file() and f.suffix.lower() in SUPPORTED_AUDIO_EXTS
     ]
 
-    if len(cue_files) != 1:
-        msg = f"{directory} | Пропущено: найдено {len(cue_files)} .cue файлов (ожидался ровно 1)."
+    if len(audio_files) != 1:
+        msg = (
+            f"{directory} | Пропущено: найдено {len(audio_files)} аудиофайлов "
+            f"({', '.join(SUPPORTED_AUDIO_EXTS)}), ожидался ровно 1."
+        )
         if dry_run:
             print(f"[DRY-RUN][ПРОПУСК] {msg}")
         else:
             log_message(error_log, msg)
         return
 
-    if len(flac_files) != 1:
-        msg = f"{directory} | Пропущено: найдено {len(flac_files)} .flac файлов (ожидался ровно 1)."
+    audio_file = audio_files[0]
+    cue_file = select_cue_file(cue_files, audio_file)
+
+    if cue_file is None:
+        cue_names = ", ".join(c.name for c in cue_files)
+        msg = (
+            f"{directory} | Пропущено: найдено {len(cue_files)} .cue файлов ({cue_names}), "
+            f"не удалось однозначно выбрать подходящий для {audio_file.name}."
+        )
         if dry_run:
             print(f"[DRY-RUN][ПРОПУСК] {msg}")
         else:
             log_message(error_log, msg)
         return
 
-    cue_file = cue_files[0]
-    flac_file = flac_files[0]
-
-    # В режиме dry-run проверяем читаемость/кодировку CUE без записи на диск
+    # В режиме dry-run проверяем читаемость/кодировку выбранного CUE без записи на диск
     if dry_run:
         try:
             _, source_encoding = read_cue_utf8(cue_file)
+            extra_info = ""
+            if len(cue_files) > 1:
+                ignored = [c.name for c in cue_files if c != cue_file]
+                extra_info = f" (игнорированы: {', '.join(ignored)})"
+
             print(
                 f"[DRY-RUN][ГОТОВО К НАРЕЗКЕ] {directory} | "
-                f"CUE: {cue_file.name} ({source_encoding}) | FLAC: {flac_file.name}"
+                f"CUE: {cue_file.name} ({source_encoding}){extra_info} | "
+                f"Аудио: {audio_file.name}"
             )
         except Exception as e:
             print(f"[DRY-RUN][ОШИБКА ЧТЕНИЯ CUE] {directory} | {e}")
@@ -97,13 +168,13 @@ def process_directory(
         temp_utf8_cue = cue_file.with_name(f".tmp_utf8_{cue_file.name}")
         temp_utf8_cue.write_text(utf8_text, encoding="utf-8")
 
-        # 2. Нарезка образа на основе временного UTF-8 CUE
+        # 2. Нарезка образа на основе временного UTF-8 CUE в формат FLAC
         split_cmd = [
             "shnsplit",
             "-f", temp_utf8_cue.name,
             "-o", "flac",
             "-t", "%n - %t",
-            flac_file.name,
+            audio_file.name,
         ]
         subprocess.run(
             split_cmd,
@@ -135,18 +206,19 @@ def process_directory(
             text=True,
         )
 
-        # 4. Удаляем временный файл и переименовываем нетронутые исходники в .backup
+        # 4. Удаляем временный файл и переименовываем ВСЕ .cue и исходный аудиофайл в .backup
         temp_utf8_cue.unlink(missing_ok=True)
 
-        cue_backup = cue_file.with_name(cue_file.name + ".backup")
-        flac_backup = flac_file.with_name(flac_file.name + ".backup")
+        for c in cue_files:
+            c.rename(c.with_name(c.name + ".backup"))
 
-        cue_file.rename(cue_backup)
-        flac_file.rename(flac_backup)
+        audio_backup = audio_file.with_name(audio_file.name + ".backup")
+        audio_file.rename(audio_backup)
 
         msg = (
             f"{directory} | Успешно нарезано треков: {len(new_tracks)} | "
-            f"Кодировка CUE: {source_encoding} | Исходник: {flac_file.name}"
+            f"Использован CUE: {cue_file.name} ({source_encoding}) | "
+            f"Исходник: {audio_file.name}"
         )
         print(f"  -> {msg}")
         log_message(success_log, msg)
@@ -168,7 +240,7 @@ def process_directory(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Рекурсивная нарезка CUE+FLAC с автоконвертацией в UTF-8, сохранением исходников (.backup) и логированием."
+        description="Рекурсивная нарезка CUE+FLAC/APE с автоконвертацией в UTF-8, сохранением исходников (.backup) и логированием."
     )
     parser.add_argument(
         "target_dir",
@@ -203,7 +275,7 @@ def main():
     error_log = log_dir / "cue_split_error.log"
 
     if args.dry_run:
-        print(f"=== РЕЖИМ ПРОБНОГО ЗАПУСКА (DRY-RUN) ===")
+        print("=== РЕЖИМ ПРОБНОГО ЗАПУСКА (DRY-RUN) ===")
         print(f"Сканируемая директория: {target_dir}\n")
     else:
         print(f"Старт сканирования: {target_dir}")
