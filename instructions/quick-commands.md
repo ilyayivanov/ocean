@@ -73,3 +73,8 @@ sudo mount -t ntfs3 -o loop,ro /mnt/usb_hdd/backup/WD10EALX-609BA0/disk.img /mnt
 tar -C /mnt/old_disk -cf - . | pv | tar -C /mnt/nas/media/wdrst --no-same-owner --no-same-permissions -xf -
 chmod -R u=rwX,g=rX,o= /mnt/nas/media/wdrst
 ```
+# Сгенерировать пару SSH-ключей
+
+```bash
+ssh-keygen -t ed25519 -C "ваш_email@example.com"
+```

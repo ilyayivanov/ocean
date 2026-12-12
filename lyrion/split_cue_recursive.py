@@ -26,26 +26,21 @@ def log_message(log_path: Path, message: str):
         f.write(f"[{timestamp}] {message}\n")
 
 
-def create_utf8_cue(original_cue: Path) -> tuple[Path, str]:
+def read_cue_utf8(original_cue: Path) -> tuple[str, str]:
     """
     Читает исходный .cue файл, определяет кодировку (UTF-8 или Windows-1251)
-    и создает временный файл в UTF-8 без изменения оригинала.
+    и возвращает текст в UTF-8 вместе с названием исходной кодировки.
     """
     raw_bytes = original_cue.read_bytes()
 
     try:
-        # Проверяем, является ли файл валидным UTF-8 (включая UTF-8 с BOM)
         text = raw_bytes.decode("utf-8-sig")
         detected_encoding = "utf-8"
     except UnicodeDecodeError:
-        # Если не UTF-8, декодируем как Windows-1251 (стандарт для кириллических CUE)
         text = raw_bytes.decode("cp1251")
         detected_encoding = "windows-1251"
 
-    temp_cue = original_cue.with_name(f".tmp_utf8_{original_cue.name}")
-    temp_cue.write_text(text, encoding="utf-8")
-
-    return temp_cue, detected_encoding
+    return text, detected_encoding
 
 
 def process_directory(
@@ -53,37 +48,54 @@ def process_directory(
     cue_files: list[Path],
     success_log: Path,
     error_log: Path,
+    dry_run: bool = False,
 ):
-    """Обрабатывает одну директорию с найденными .cue файлами."""
+    """Обрабатывает или симулирует обработку одной директории с .cue файлами."""
     flac_files = [
         f for f in directory.iterdir()
         if f.is_file() and f.suffix.lower() == ".flac"
     ]
 
     if len(cue_files) != 1:
-        log_message(
-            error_log,
-            f"{directory} | Пропущено: найдено {len(cue_files)} .cue файлов (ожидался ровно 1).",
-        )
+        msg = f"{directory} | Пропущено: найдено {len(cue_files)} .cue файлов (ожидался ровно 1)."
+        if dry_run:
+            print(f"[DRY-RUN][ПРОПУСК] {msg}")
+        else:
+            log_message(error_log, msg)
         return
 
     if len(flac_files) != 1:
-        log_message(
-            error_log,
-            f"{directory} | Пропущено: найдено {len(flac_files)} .flac файлов (ожидался ровно 1).",
-        )
+        msg = f"{directory} | Пропущено: найдено {len(flac_files)} .flac файлов (ожидался ровно 1)."
+        if dry_run:
+            print(f"[DRY-RUN][ПРОПУСК] {msg}")
+        else:
+            log_message(error_log, msg)
         return
 
     cue_file = cue_files[0]
     flac_file = flac_files[0]
-    print(f"Обработка: {directory}")
 
+    # В режиме dry-run проверяем читаемость/кодировку CUE без записи на диск
+    if dry_run:
+        try:
+            _, source_encoding = read_cue_utf8(cue_file)
+            print(
+                f"[DRY-RUN][ГОТОВО К НАРЕЗКЕ] {directory} | "
+                f"CUE: {cue_file.name} ({source_encoding}) | FLAC: {flac_file.name}"
+            )
+        except Exception as e:
+            print(f"[DRY-RUN][ОШИБКА ЧТЕНИЯ CUE] {directory} | {e}")
+        return
+
+    print(f"Обработка: {directory}")
     before_files = set(directory.iterdir())
     temp_utf8_cue: Path | None = None
 
     try:
-        # 1. Создаем временный CUE в UTF-8, не трогая исходный файл
-        temp_utf8_cue, source_encoding = create_utf8_cue(cue_file)
+        # 1. Декодируем и записываем временный CUE в UTF-8, не трогая оригинал
+        utf8_text, source_encoding = read_cue_utf8(cue_file)
+        temp_utf8_cue = cue_file.with_name(f".tmp_utf8_{cue_file.name}")
+        temp_utf8_cue.write_text(utf8_text, encoding="utf-8")
 
         # 2. Нарезка образа на основе временного UTF-8 CUE
         split_cmd = [
@@ -169,6 +181,11 @@ def main():
         default=Path.cwd(),
         help="Директория для сохранения лог-файлов (по умолчанию — текущая папка)",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Пробный запуск: проверка папок и кодировок без изменения файлов и записи логов",
+    )
     args = parser.parse_args()
 
     target_dir = args.target_dir.resolve()
@@ -178,17 +195,21 @@ def main():
         print(f"Ошибка: директория '{target_dir}' не существует.")
         sys.exit(1)
 
-    check_dependencies()
-    log_dir.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        check_dependencies()
+        log_dir.mkdir(parents=True, exist_ok=True)
 
     success_log = log_dir / "cue_split_success.log"
     error_log = log_dir / "cue_split_error.log"
 
-    print(f"Старт сканирования: {target_dir}")
-    print(f"Лог успехов: {success_log}")
-    print(f"Лог ошибок:  {error_log}\n")
+    if args.dry_run:
+        print(f"=== РЕЖИМ ПРОБНОГО ЗАПУСКА (DRY-RUN) ===")
+        print(f"Сканируемая директория: {target_dir}\n")
+    else:
+        print(f"Старт сканирования: {target_dir}")
+        print(f"Лог успехов: {success_log}")
+        print(f"Лог ошибок:  {error_log}\n")
 
-    # Рекурсивный поиск директорий с .cue (игнорируя скрытые временные файлы)
     dirs_with_cue: dict[Path, list[Path]] = {}
     for root, _, files in os.walk(target_dir):
         root_path = Path(root)
@@ -209,9 +230,10 @@ def main():
             cue_files=dirs_with_cue[directory],
             success_log=success_log,
             error_log=error_log,
+            dry_run=args.dry_run,
         )
 
-    print("\nОбработка завершена.")
+    print("\nПроверка завершена." if args.dry_run else "\nОбработка завершена.")
 
 
 if __name__ == "__main__":
