@@ -125,7 +125,7 @@ $if(%date%,$set(_album_folder,%_album_folder% \($left(%date%,4)\)))
 $set(_album_folder,$rreplace(%_album_folder%,[\\/:*?"<>|],_))
 
 $noop(--- Имя файла: Диск-Трек. Произведение - Часть ---)
-$set(_disc_track,$if($gt(%totaldiscs%,1),%discnumber%-,)$num(%tracknumber%,2))
+$set(_disc_track,$if($gt(%totaldiscs%,1),$num(%discnumber%,2)-,)$num(%tracknumber%,2))
 $set(_track_title,$if($and(%work%,$ne(%work%,%title%)),%work% - %title%,%title%))
 $set(_track_title,$rreplace(%_track_title%,[\\/:*?"<>|],_))
 
