@@ -50,8 +50,14 @@ ssh имя_пользователя@192.168.89.203
          - /etc/localtime:/etc/localtime:ro
          - /etc/timezone:/etc/timezone:ro
          - type: bind
-           source: /mnt/nas/media/Music
+           source: /mnt/nas/media/music
            target: /music
+           read_only: true
+           bind:
+             propagation: rshared
+         - type: bind
+           source: /mnt/nas/media/wdrst
+           target: /wdrst
            read_only: true
            bind:
              propagation: rshared
