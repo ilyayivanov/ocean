@@ -9,6 +9,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+# Example:
+# sudo -u archive_admin IMMICH_API_KEY="$IMMICH_API_KEY" export_album.py "2026-10-24_Moscow_Kanikuly" /mnt/nas/archive/custom/Themes /mnt/nas/archive/custom/PhoneExport --log-dir /tmp
+
 # Настройки по умолчанию под вашу инфраструктуру
 DEFAULT_IMMICH_URL = "http://192.168.89.203:2283"
 
