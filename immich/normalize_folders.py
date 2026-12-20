@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# Зависимость:
+# Зависимость (нужна только при использовании флага --use-exif):
 # pip install Pillow
 
 import argparse
@@ -66,7 +66,7 @@ def get_exif_date(file_path: Path) -> datetime | None:
     return None
 
 
-def get_earliest_date(folder_path: Path) -> tuple[datetime | None, str]:
+def get_earliest_date(folder_path: Path, use_exif: bool = False) -> tuple[datetime | None, str]:
     """
     Находит самую раннюю дату среди всех файлов внутри директории (рекурсивно).
     Возвращает кортеж (дата, источник_даты).
@@ -78,8 +78,13 @@ def get_earliest_date(folder_path: Path) -> tuple[datetime | None, str]:
         for file in files:
             file_path = Path(root) / file
             try:
-                dt = get_exif_date(file_path)
-                current_source = "EXIF"
+                dt = None
+                current_source = "FS_STAT"
+
+                if use_exif:
+                    dt = get_exif_date(file_path)
+                    if dt is not None:
+                        current_source = "EXIF"
 
                 if dt is None:
                     stat = file_path.stat()
@@ -125,16 +130,18 @@ def normalize_directory(
     base_path: str,
     apply_changes: bool,
     keep_old_dates: bool,
+    use_exif: bool,
     ignore_folders: set[str],
     logger: logging.Logger
 ):
     base = Path(base_path)
     mode_label = "APPLY (РЕАЛЬНОЕ ПЕРЕИМЕНОВАНИЕ)" if apply_changes else "DRY-RUN (ПРЕДПРОСМОТР)"
+    exif_label = "ВКЛ (EXIF + ФС)" if use_exif else "ВЫКЛ (только ФС)"
 
     logger.info("=" * 70)
-    logger.info(f"Запуск обработки | Директория: {base} | Режим: {mode_label}")
-    if not HAS_PIL:
-        logger.warning("Библиотека Pillow не установлена. Даты будут браться только из ФС.")
+    logger.info(f"Запуск обработки | Директория: {base} | Режим: {mode_label} | EXIF: {exif_label}")
+    if use_exif and not HAS_PIL:
+        logger.warning("Передан флаг --use-exif, но библиотека Pillow не установлена. Даты будут браться только из ФС.")
 
     if not base.exists() or not base.is_dir():
         logger.error(f"[FAILED] Целевая директория не существует или не является папкой: {base}")
@@ -165,7 +172,7 @@ def normalize_directory(
             stats["already_valid"] += 1
             continue
 
-        earliest_date, date_source = get_earliest_date(item)
+        earliest_date, date_source = get_earliest_date(item, use_exif=use_exif)
         if earliest_date is None:
             msg = f"'{old_name}' — пустая папка или нет доступных файлов для определения даты"
             logger.error(f"[FAILED] {msg}")
@@ -254,6 +261,11 @@ def parse_args() -> argparse.Namespace:
         help="Не удалять старые цифры дат из исходного названия папки."
     )
     parser.add_argument(
+        "--use-exif",
+        action="store_true",
+        help="Извлекать дату съёмки из EXIF-метаданных изображений (требуется Pillow). По умолчанию используются только даты файловой системы."
+    )
+    parser.add_argument(
         "--ignore",
         nargs="*",
         default=list(DEFAULT_IGNORE),
@@ -269,6 +281,7 @@ if __name__ == "__main__":
         base_path=args.path,
         apply_changes=args.apply,
         keep_old_dates=args.keep_old_dates,
+        use_exif=args.use_exif,
         ignore_folders=set(args.ignore),
         logger=app_logger
     )
