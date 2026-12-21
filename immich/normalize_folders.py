@@ -17,7 +17,7 @@ try:
 except ImportError:
     HAS_PIL = False
 
-VALID_PATTERN = re.compile(r"^\d{8}(?:_\d{8})?_[^\s]+$")
+VALID_PATTERN = re.compile(r"^\d{8}(?:_\d{8})?_[a-zA-Zа-яА-ЯёЁ0-9_-]+$")
 DEFAULT_IGNORE = {"Print", "Relex"}
 
 
@@ -103,23 +103,37 @@ def get_earliest_date(folder_path: Path, use_exif: bool = False) -> tuple[dateti
     return earliest, source
 
 
-def to_camel_case(name: str) -> str:
-    """Удаляет пробелы и запятые, делает каждое слово с заглавной буквы."""
-    cleaned = name.replace(",", " ")
+def to_camel_case(name: str, keep_digits: bool = False) -> str:
+    """
+    Удаляет спецсимволы, знаки пунктуации, скобки и пробелы,
+    оставляя только буквы, нижние подчеркивания и дефисы (и цифры при keep_digits=True),
+    и делает заглавной первую букву каждого слова, в том числе после _ и -.
+    """
+    pattern = r"[^a-zA-Zа-яА-ЯёЁ0-9_-]+" if keep_digits else r"[^a-zA-Zа-яА-ЯёЁ_-]+"
+    cleaned = re.sub(pattern, " ", name)
     words = cleaned.split()
 
     result_words = []
     for word in words:
         if not word:
             continue
-        result_words.append(word[0].upper() + word[1:])
+        parts = re.split(r"([_-])", word)
+        capitalized_parts = [
+            part[0].upper() + part[1:] if part and part not in ("_", "-") else part
+            for part in parts
+        ]
+        result_words.append("".join(capitalized_parts))
 
-    return "".join(result_words)
+    result = "".join(result_words)
+    result = re.sub(r"_{2,}", "_", result)
+    result = re.sub(r"-{2,}", "-", result)
+    return result.strip("_-")
 
 
 def clean_old_dates_from_name(name: str) -> str:
     """Убирает старые нестандартизированные даты из начала или конца названия."""
     name = re.sub(r"^\d{4}-\d{2}_", "", name)
+    name = re.sub(r"^\d{8}(?:_\d{8})?_", "", name)
     name = re.sub(r"^\d{8}_\d{2}_", "", name)
     name = re.sub(r"[\s_]\d{2}\.\d{2}\.\d{2,4}$", "", name)
     name = re.sub(r"[\s_]\d{6,8}$", "", name)
@@ -172,17 +186,22 @@ def normalize_directory(
             stats["already_valid"] += 1
             continue
 
-        earliest_date, date_source = get_earliest_date(item, use_exif=use_exif)
-        if earliest_date is None:
-            msg = f"'{old_name}' — пустая папка или нет доступных файлов для определения даты"
-            logger.error(f"[FAILED] {msg}")
-            stats["failed"] += 1
-            failed_log.append(msg)
-            continue
+        existing_date_match = re.match(r"^(\d{8}(?:_\d{8})?)_", old_name)
+        if existing_date_match:
+            date_prefix = existing_date_match.group(1)
+            date_source = "EXISTING_NAME"
+        else:
+            earliest_date, date_source = get_earliest_date(item, use_exif=use_exif)
+            if earliest_date is None:
+                msg = f"'{old_name}' — пустая папка или нет доступных файлов для определения даты"
+                logger.error(f"[FAILED] {msg}")
+                stats["failed"] += 1
+                failed_log.append(msg)
+                continue
+            date_prefix = earliest_date.strftime("%Y%m%d")
 
-        date_prefix = earliest_date.strftime("%Y%m%d")
         raw_title = old_name if keep_old_dates else clean_old_dates_from_name(old_name)
-        camel_title = to_camel_case(raw_title)
+        camel_title = to_camel_case(raw_title, keep_digits=keep_old_dates)
 
         new_name = f"{date_prefix}_{camel_title}" if camel_title else date_prefix
         new_path = base / new_name

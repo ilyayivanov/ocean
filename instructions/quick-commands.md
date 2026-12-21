@@ -78,3 +78,9 @@ chmod -R u=rwX,g=rX,o= /mnt/nas/media/wdrst
 ```bash
 ssh-keygen -t ed25519 -C "ваш_email@example.com"
 ```
+
+# Удалить учетные данные для сетевого размещения в Windows
+```
+Win + R
+control /name Microsoft.CredentialManager
+```
