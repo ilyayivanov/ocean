@@ -16,7 +16,7 @@ from pathlib import Path
 # sudo -u archive_admin IMMICH_API_KEY="$IMMICH_API_KEY" export_album.py "2026-10-24_Moscow_Kanikuly" /mnt/nas/archive/custom/Themes /mnt/nas/archive/custom/PhoneExport --log-dir /tmp
 
 # Настройки по умолчанию под вашу инфраструктуру
-DEFAULT_IMMICH_URL = "http://192.168.89.203:2283"
+DEFAULT_IMMICH_URL = "http://127.0.0.1:2283"
 ARCHIVE_ROOT = Path("/mnt/nas/archive")
 
 # Соответствие путей внутри контейнера Immich реальным путям на хосте
@@ -227,8 +227,7 @@ def main():
     parser.add_argument("search_dir", nargs="?", help="Дополнительный каталог для рекурсивного поиска дубликатов")
     parser.add_argument(
         "--api-key",
-        default=os.environ.get("IMMICH_API_KEY"),
-        help="API-ключ Immich (или задайте через переменную окружения IMMICH_API_KEY)",
+        help="API-ключ Immich, если IMMICH_API_KEY не задана или пуста",
     )
     parser.add_argument(
         "--url",
@@ -249,6 +248,7 @@ def main():
     )
 
     args = parser.parse_args()
+    args.api_key = os.environ.get("IMMICH_API_KEY") or args.api_key
     if args.search_dir is None and args.log_file is None:
         parser.error("укажите путь журнала через --log-file")
 

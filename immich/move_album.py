@@ -254,11 +254,16 @@ def main() -> int:
     parser.add_argument("album", help="Точное название исходного альбома")
     parser.add_argument("target_dir", type=Path, help="Каталог назначения внутри /mnt/nas/archive/custom")
     parser.add_argument("--log-file", required=True, type=Path, help="Путь к журналу перемещения")
-    parser.add_argument("--url", default=os.environ.get("IMMICH_URL", DEFAULT_IMMICH_URL), help="URL Immich")
-    parser.add_argument("--api-key", default=os.environ.get("IMMICH_API_KEY"), help="Ключ доступа Immich")
+    parser.add_argument(
+        "--url",
+        default=os.environ.get("IMMICH_URL", DEFAULT_IMMICH_URL),
+        help=f"URL сервера Immich (по умолчанию: {DEFAULT_IMMICH_URL})",
+    )
+    parser.add_argument("--api-key", help="API-ключ Immich, если IMMICH_API_KEY не задана или пуста")
     parser.add_argument("--timeout", type=int, default=900, help="Лимит ожидания фоновой операции в секундах")
     parser.add_argument("--dry-run", action="store_true", help="Записать план без копирования и изменений в Immich")
     args = parser.parse_args()
+    args.api_key = os.environ.get("IMMICH_API_KEY") or args.api_key
     if not args.api_key or args.timeout <= 0:
         parser.error("нужны API-ключ (--api-key или IMMICH_API_KEY) и положительный --timeout")
 
