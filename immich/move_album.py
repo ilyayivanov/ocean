@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import filecmp
 import http.client
 import json
 import logging
@@ -177,26 +178,35 @@ def library_for_path(libraries: list, path: str) -> dict:
 
 def wait_for_copies(url, api_key, plan, container_directory, library_id, timeout) -> dict:
     prefix = container_directory.rstrip("/") + "/"
-    expected = {prefix + item.destination.name for item in plan}
+    expected_sizes = {prefix + item.destination.name: item.source_stamp[2] for item in plan}
     originals = {item.asset_id for item in plan}
     # Поиск Immich использует LIKE. Точный путь дополнительно проверяется в ответе.
     escaped_prefix = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    filters = {"originalPath": escaped_prefix, "libraryId": library_id, "isOffline": False}
+    filters = {"originalPath": escaped_prefix, "libraryId": library_id, "isOffline": False, "withExif": True}
     deadline = time.monotonic() + timeout
     while True:
         found = {}
+        pending_metadata = set()
         for asset in search_assets(url, api_key, filters):
             path = asset.get("originalPath")
-            if path in expected:
+            if path in expected_sizes:
                 asset_id = asset["id"]
                 if asset_id in originals or (path in found and found[path] != asset_id):
                     raise RuntimeError(f"Immich неоднозначно сопоставил копию {path}")
                 found[path] = asset_id
-        if found.keys() == expected and len(set(found.values())) == len(plan):
+                indexed_size = (asset.get("exifInfo") or {}).get("fileSizeInByte")
+                if indexed_size != expected_sizes[path]:
+                    pending_metadata.add(path)
+        if len(set(found.values())) != len(found):
+            raise RuntimeError("Immich сопоставил несколько путей одному ассету")
+        if found.keys() == expected_sizes.keys() and not pending_metadata:
             return found
         if time.monotonic() >= deadline:
-            missing = sorted(expected - found.keys())
-            raise RuntimeError(f"Immich не проиндексировал все копии: {missing}")
+            missing = sorted(expected_sizes.keys() - found.keys())
+            raise RuntimeError(
+                f"Immich не завершил проверку копий. Отсутствуют в индексе: {missing}. "
+                f"Нет метаданных или размер отличается: {sorted(pending_metadata)}."
+            )
         time.sleep(POLL_INTERVAL)
 
 
@@ -265,7 +275,9 @@ def move_album(args) -> None:
     existing_ids = None
     if args.target_album is None:
         target = args.target_dir.expanduser().resolve()
-        destination_name = f"[MOVED_{datetime.now():%Y%m%d-%H%M}] {args.album}"
+        destination_name = None
+        if args.create_album:
+            destination_name = f"[MOVED_{datetime.now():%Y%m%d-%H%M}] {args.album}"
         destination_id = None
     else:
         destination = get_album_by_name(albums, args.target_album, role="целевого")
@@ -309,27 +321,31 @@ def move_album(args) -> None:
     if len(snapshot) != len(assets) or album.get("assetCount", len(assets)) != len(assets):
         raise RuntimeError("Immich вернул неполный или неоднозначный список исходных ассетов")
 
-    libraries = api("libraries")
-    target_library = library_for_path(libraries, container_directory)
     plan = plan_copies(api, assets, target, user_id)
+    needs_library = bool(plan) or destination_name is not None
+    libraries = api("libraries") if needs_library else []
+    target_library_id = (
+        library_for_path(libraries, container_directory)["id"] if needs_library else None
+    )
     source_libraries = {
         library_for_path(libraries, "/external/" + item.source.relative_to(external_root).as_posix())["id"]
         for item in plan if item.external
     }
 
     logger.info("Исходный альбом %r (ID %s).", args.album, album_id)
-    if destination_id is None:
+    if args.create_album:
         logger.info("Будет создан новый альбом %r.", destination_name)
-    else:
+    elif destination_id is not None:
         logger.info("Целевой альбом %r (ID %s).", destination_name, destination_id)
-    logger.info("Файлов к копированию: %d. Каталог: %s. Библиотека назначения: %s.",
-                len(plan), target, target_library["id"])
+    logger.info("Файлов к копированию: %d. Каталог: %s.", len(plan), target)
+    if target_library_id is not None:
+        logger.info("Библиотека назначения: %s.", target_library_id)
     if args.dry_run:
         for item in plan:
             logger.info("[DRY-RUN] %s -> %s", item.source, item.destination)
         return
 
-    if destination_id is None:
+    if args.create_album:
         destination_id = api("albums", "POST", {"albumName": destination_name})["id"]
         logger.info("Создан клон %r (ID %s)", destination_name, destination_id)
     target.mkdir(parents=True, exist_ok=True)
@@ -339,20 +355,26 @@ def move_album(args) -> None:
         stamp = file_stamp(item.destination)
         if stamp[2] != item.source_stamp[2] or file_stamp(item.source) != item.source_stamp:
             raise RuntimeError(f"Исходник изменился при копировании: {item.source}")
+        if destination_id is None:
+            if not filecmp.cmp(item.source, item.destination, shallow=False):
+                raise RuntimeError(f"Копия отличается от исходника: {item.source} -> {item.destination}")
+            if file_stamp(item.source) != item.source_stamp or file_stamp(item.destination) != stamp:
+                raise RuntimeError(f"Файл изменился при проверке копии: {item.source} -> {item.destination}")
         copied_stamps[item.destination] = stamp
         logger.info("Скопирован %s -> %s", item.source, item.destination)
 
     copies = {}
     if plan:
-        api(f"libraries/{target_library['id']}/scan", "POST")
-        logger.info("Ожидание индексации копий в Immich")
-        copies = wait_for_copies(
-            args.url, args.api_key, plan, container_directory, target_library["id"], args.timeout
-        )
+        api(f"libraries/{target_library_id}/scan", "POST")
+        logger.info("Ожидание индексации копий и извлечения метаданных в Immich")
+        copies = wait_for_copies(args.url, args.api_key, plan, container_directory, target_library_id, args.timeout)
+        logger.info("Immich проиндексировал и обновил метаданные для %d копий.", len(copies))
+    if destination_id is not None:
         add_copies(api, destination_id, copies)
-    verify_destination(args.url, args.api_key, destination_id, copies, existing_ids)
-
-    logger.info("В целевом альбоме %r проверено копий: %d.", destination_name, len(copies))
+        verify_destination(args.url, args.api_key, destination_id, copies, existing_ids)
+        logger.info("В целевом альбоме %r проверено копий: %d.", destination_name, len(copies))
+    else:
+        logger.info("В каталоге %s побайтово проверено копий: %d.", target, len(plan))
     logger.info("Подтверждение удалит старый альбом и %d исходных файлов. "
                 "Старые ассеты также исчезнут из других альбомов, где они использовались.", len(plan))
     try:
@@ -360,7 +382,7 @@ def move_album(args) -> None:
     except EOFError:
         confirmed = False
     if not confirmed:
-        logger.info("Удаление отменено. Копии сохранены в альбоме %r.", destination_name)
+        logger.info("Удаление отменено. Копии сохранены в каталоге %s.", target)
         return
 
     current = api(f"albums/{album_id}")
@@ -369,35 +391,40 @@ def move_album(args) -> None:
         raise RuntimeError("Исходный альбом изменился после начала перемещения")
     if album_snapshot(current_assets) != snapshot:
         raise RuntimeError("Состав исходного альбома изменился после начала перемещения")
-    verify_destination(args.url, args.api_key, destination_id, copies, existing_ids)
+    if destination_id is not None:
+        verify_destination(args.url, args.api_key, destination_id, copies, existing_ids)
     for item in plan:
         source_changed = file_stamp(item.source) != item.source_stamp
         copy_changed = file_stamp(item.destination) != copied_stamps[item.destination]
         if source_changed or copy_changed:
             raise RuntimeError(f"Файл изменился после копирования: {item.source} -> {item.destination}")
 
-    logger.info("Удаление подтверждено. Исходный альбом ID %s, целевой ID %s.", album_id, destination_id)
-    if existing_ids is None:
+    logger.info("Удаление подтверждено. Исходный альбом ID %s.", album_id)
+    if args.create_album:
         # Проверяем право обновления имени нового альбома до удаления оригиналов.
         rename_album(api, destination_id, destination_name)
     remove_originals(api, plan, source_libraries, args.timeout)
     api(f"albums/{album_id}", "DELETE")
     logger.info("Удалён исходный альбом ID %s", album_id)
-    if existing_ids is None:
+    if args.create_album:
         rename_album(api, destination_id, args.album)
         destination_name = args.album
-    else:
+    elif destination_id is not None:
         removed_ids = {item.asset_id for item in plan}
         verify_destination(args.url, args.api_key, destination_id, copies, existing_ids - removed_ids)
-    logger.info("Перемещение завершено. Альбом %r (ID %s).", destination_name, destination_id)
+    if destination_id is None:
+        logger.info("Перемещение завершено. Файлы в каталоге %s.", target)
+    else:
+        logger.info("Перемещение завершено. Альбом %r (ID %s).", destination_name, destination_id)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Переместить альбом Immich внутри датасета archive.")
     parser.add_argument("album", help="Точное название исходного альбома")
     destination = parser.add_mutually_exclusive_group(required=True)
-    destination.add_argument("--target-dir", type=Path, help="Каталог назначения при создании нового альбома")
+    destination.add_argument("--target-dir", type=Path, help="Каталог назначения для переноса файлов")
     destination.add_argument("--target-album", help="Точное имя существующего альбома с файлами из одного каталога")
+    parser.add_argument("--create-album", action="store_true", help="Создать альбом при переносе с --target-dir")
     parser.add_argument("--log-file", required=True, type=Path, help="Путь к журналу перемещения")
     parser.add_argument(
         "--url",
@@ -408,6 +435,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=900, help="Лимит ожидания фоновой операции в секундах")
     parser.add_argument("--dry-run", action="store_true", help="Записать план без копирования и изменений в Immich")
     args = parser.parse_args()
+    if args.create_album and args.target_dir is None:
+        parser.error("--create-album используется только вместе с --target-dir")
     args.api_key = os.environ.get("IMMICH_API_KEY") or args.api_key
     if not args.api_key or args.timeout <= 0:
         parser.error("нужны API-ключ (--api-key или IMMICH_API_KEY) и положительный --timeout")
