@@ -66,7 +66,7 @@ def api_request(base_url: str, endpoint: str, api_key: str, method: str = "GET",
             return json.loads(body) if body else None
     except urllib.error.HTTPError as exc:
         exc.close()
-        raise RuntimeError(f"HTTP {exc.code} при запросе {endpoint}") from exc
+        raise RuntimeError(f"HTTP {exc.code} при запросе {method} {endpoint}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Ошибка сети при запросе {endpoint}: {exc.reason}") from exc
 
@@ -218,6 +218,12 @@ def verify_clone(url, api_key, clone_id: str, copies: dict) -> None:
         raise RuntimeError(f"Состав альбома {clone_id} не совпадает с полным набором копий")
 
 
+def rename_album(api, album_id: str, name: str) -> None:
+    updated = api(f"albums/{album_id}", "PATCH", {"albumName": name})
+    if updated["albumName"] != name:
+        raise RuntimeError(f"Immich не подтвердил имя альбома ID {album_id}: {name!r}")
+
+
 def remove_originals(api, plan: list[PlannedCopy], source_libraries: set[str], timeout: int) -> None:
     managed = [item for item in plan if not item.external]
     for start in range(0, len(managed), BATCH_SIZE):
@@ -326,12 +332,12 @@ def move_album(args) -> None:
             raise RuntimeError(f"Файл изменился после копирования: {item.source} -> {item.destination}")
 
     logger.info("Удаление подтверждено. Исходный альбом ID %s, клон ID %s.", album_id, clone_id)
+    # Проверяем право и возможность обновления имени до удаления оригиналов.
+    rename_album(api, clone_id, clone_name)
     remove_originals(api, plan, source_libraries, args.timeout)
     api(f"albums/{album_id}", "DELETE")
     logger.info("Удалён исходный альбом ID %s", album_id)
-    renamed = api(f"albums/{clone_id}", "PUT", {"albumName": args.album})
-    if renamed["albumName"] != args.album:
-        raise RuntimeError(f"Immich не подтвердил переименование клона ID {clone_id}")
+    rename_album(api, clone_id, args.album)
     logger.info("Перемещение завершено. Альбом %r (ID %s).", args.album, clone_id)
 
 
