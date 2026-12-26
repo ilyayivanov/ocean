@@ -1,30 +1,29 @@
 #!/usr/bin/env python3
 import argparse
 import http.client
+import json
+import logging
 import os
+import shutil
 import stat
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from export_album import (
-    DEFAULT_IMMICH_URL,
-    PATH_MAPPINGS,
-    api_request,
-    available_path,
-    copy_original,
-    get_album_assets,
-    get_album_by_name,
-    logger,
-    map_container_path,
-    search_assets,
-    setup_logging,
-)
-
+DEFAULT_IMMICH_URL = "http://127.0.0.1:2283"
+ARCHIVE_ROOT = Path("/mnt/nas/archive")
+PATH_MAPPINGS = {
+    "/external/": ARCHIVE_ROOT / "custom",
+    "/data/": ARCHIVE_ROOT / "immich",
+}
 BATCH_SIZE = 100
 POLL_INTERVAL = 5
+logger = logging.getLogger("immich_mover")
 
 
 @dataclass(frozen=True)
@@ -34,6 +33,93 @@ class PlannedCopy:
     destination: Path
     source_stamp: tuple
     external: bool
+
+
+def setup_logging(log_file: Path) -> None:
+    logger.setLevel(logging.INFO)
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(console)
+
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    journal = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+    journal.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(journal)
+
+
+def api_request(base_url: str, endpoint: str, api_key: str, method: str = "GET", payload: dict | None = None):
+    base_url = base_url.rstrip("/")
+    if not base_url.endswith("/api"):
+        base_url += "/api"
+
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+
+    request = urllib.request.Request(f"{base_url}/{endpoint}", data=data, headers=headers, method=method)
+    request.add_unredirected_header("x-api-key", api_key)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            body = response.read()
+            return json.loads(body) if body else None
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise RuntimeError(f"HTTP {exc.code} при запросе {endpoint}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Ошибка сети при запросе {endpoint}: {exc.reason}") from exc
+
+
+def get_album_by_name(base_url: str, api_key: str, album_name: str) -> dict:
+    albums = api_request(base_url, "albums", api_key)
+    matched = [album for album in albums if album.get("albumName") == album_name]
+    if not matched:
+        raise RuntimeError(f"Альбом с именем {album_name!r} не найден.")
+    if len(matched) > 1:
+        ids = ", ".join(album["id"] for album in matched)
+        raise RuntimeError(f"Несколько альбомов с именем {album_name!r} (ID: {ids}).")
+    return matched[0]
+
+
+def search_assets(base_url: str, api_key: str, filters: dict):
+    page = 1
+    while True:
+        payload = {**filters, "page": page, "size": 250}
+        result = api_request(base_url, "search/metadata", api_key, "POST", payload)["assets"]
+        yield from result["items"]
+        if not result.get("nextPage"):
+            return
+        page += 1
+
+
+def get_album_assets(base_url: str, api_key: str, album_id: str) -> list:
+    return list(search_assets(base_url, api_key, {"albumIds": [album_id]}))
+
+
+def map_container_path(container_path: str) -> Path:
+    for container_prefix, host_prefix in PATH_MAPPINGS.items():
+        if container_path.startswith(container_prefix):
+            return host_prefix / container_path[len(container_prefix):].lstrip("/")
+    return Path(container_path)
+
+
+def available_path(directory: Path, filename: str, reserved: set[Path]) -> Path:
+    path = directory / filename
+    stem, suffix = path.stem, path.suffix
+    number = 2
+    while path in reserved or os.path.lexists(path):
+        path = directory / f"{stem} ({number}){suffix}"
+        number += 1
+    return path
+
+
+def copy_original(source: Path, destination: Path) -> None:
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".immich-") as temp_dir:
+        temp_path = Path(temp_dir) / "original"
+        shutil.copy2(source, temp_path)
+        # Публикуем готовый файл без перезаписи, даже если имя занял другой процесс.
+        os.link(temp_path, destination)
 
 
 def file_stamp(path: Path) -> tuple:
@@ -268,7 +354,7 @@ def main() -> int:
         parser.error("нужны API-ключ (--api-key или IMMICH_API_KEY) и положительный --timeout")
 
     try:
-        setup_logging(Path("."), args.log_file.expanduser().absolute())
+        setup_logging(args.log_file.expanduser().absolute())
         move_album(args)
     except KeyboardInterrupt:
         logger.warning("Перемещение прервано. Проверьте последние операции в журнале.")
