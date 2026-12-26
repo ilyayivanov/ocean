@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+import argparse
+import http.client
+import os
+import stat
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from export_album import (
+    DEFAULT_IMMICH_URL,
+    PATH_MAPPINGS,
+    api_request,
+    available_path,
+    copy_original,
+    get_album_assets,
+    get_album_by_name,
+    logger,
+    map_container_path,
+    search_assets,
+    setup_logging,
+)
+
+BATCH_SIZE = 100
+POLL_INTERVAL = 5
+
+
+@dataclass(frozen=True)
+class PlannedCopy:
+    asset_id: str
+    source: Path
+    destination: Path
+    source_stamp: tuple
+    external: bool
+
+
+def file_stamp(path: Path) -> tuple:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.resolve() != path:
+        raise ValueError(f"Ожидался обычный файл по пути {path}")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def album_snapshot(assets: list) -> dict:
+    return {asset["id"]: (asset["originalPath"], asset.get("livePhotoVideoId")) for asset in assets}
+
+
+def plan_copies(api, assets: list, directory: Path, user_id: str) -> list[PlannedCopy]:
+    originals = {asset["id"]: asset for asset in assets}
+    for asset in assets:
+        motion_id = asset.get("livePhotoVideoId")
+        if motion_id and motion_id not in originals:
+            originals[motion_id] = api(f"assets/{motion_id}")
+
+    reserved = set()
+    source_paths = set()
+    plan = []
+    for asset_id, asset in originals.items():
+        if asset["ownerId"] != user_id:
+            raise RuntimeError(f"Исходный ассет {asset_id} принадлежит другому пользователю Immich")
+        source = map_container_path(asset["originalPath"])
+        external = source.is_relative_to(PATH_MAPPINGS["/external/"])
+        if not external and not source.is_relative_to(PATH_MAPPINGS["/data/"]):
+            raise ValueError(f"Файл {asset_id} вне каталогов Immich: {source}")
+        if source.parent == directory or source in source_paths:
+            raise ValueError(f"Исходный путь совпадает с каталогом назначения или другим исходником: {source}")
+        stamp = file_stamp(source)
+        if external and not os.access(source.parent, os.W_OK | os.X_OK):
+            raise PermissionError(f"Нет доступа на удаление файлов из {source.parent}")
+
+        filename = asset.get("originalFileName")
+        if not filename or filename in {".", ".."} or any(char in filename for char in "/\\\0"):
+            filename = source.name
+        destination = available_path(directory, filename, reserved)
+        reserved.add(destination)
+        source_paths.add(source)
+        plan.append(PlannedCopy(asset_id, source, destination, stamp, external))
+    return plan
+
+
+def library_for_path(libraries: list, path: str) -> dict:
+    matches = [
+        library for library in libraries
+        if any(Path(path).is_relative_to(root) for root in library["importPaths"])
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(f"Путь {path} должен входить ровно в одну внешнюю библиотеку Immich")
+    return matches[0]
+
+
+def wait_for_copies(url, api_key, plan, container_directory, library_id, timeout) -> dict:
+    prefix = container_directory.rstrip("/") + "/"
+    expected = {prefix + item.destination.name for item in plan}
+    originals = {item.asset_id for item in plan}
+    # Поиск Immich использует LIKE. Точный путь дополнительно проверяется в ответе.
+    escaped_prefix = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    filters = {"originalPath": escaped_prefix, "libraryId": library_id, "isOffline": False}
+    deadline = time.monotonic() + timeout
+    while True:
+        found = {}
+        for asset in search_assets(url, api_key, filters):
+            path = asset.get("originalPath")
+            if path in expected:
+                asset_id = asset["id"]
+                if asset_id in originals or (path in found and found[path] != asset_id):
+                    raise RuntimeError(f"Immich неоднозначно сопоставил копию {path}")
+                found[path] = asset_id
+        if found.keys() == expected and len(set(found.values())) == len(plan):
+            return found
+        if time.monotonic() >= deadline:
+            missing = sorted(expected - found.keys())
+            raise RuntimeError(f"Immich не проиндексировал все копии: {missing}")
+        time.sleep(POLL_INTERVAL)
+
+
+def add_copies(api, clone_id: str, copies: dict) -> None:
+    ids = list(copies.values())
+    for start in range(0, len(ids), BATCH_SIZE):
+        batch = ids[start:start + BATCH_SIZE]
+        results = api(f"albums/{clone_id}/assets", "PUT", {"ids": batch})
+        added = {result.get("id", result.get("assetId")) for result in results if result["success"]}
+        if len(results) != len(batch) or added != set(batch):
+            failures = [result for result in results if not result["success"]]
+            raise RuntimeError(f"Immich добавил в клон {len(added)} из {len(batch)} файлов: {failures}")
+
+
+def verify_clone(url, api_key, clone_id: str, copies: dict) -> None:
+    assets = get_album_assets(url, api_key, clone_id)
+    if len(assets) != len(copies) or {a["originalPath"]: a["id"] for a in assets} != copies:
+        raise RuntimeError(f"Состав альбома {clone_id} не совпадает с полным набором копий")
+
+
+def remove_originals(api, plan: list[PlannedCopy], source_libraries: set[str], timeout: int) -> None:
+    managed = [item for item in plan if not item.external]
+    for start in range(0, len(managed), BATCH_SIZE):
+        batch = managed[start:start + BATCH_SIZE]
+        api("assets", "DELETE", {"ids": [item.asset_id for item in batch], "force": True})
+
+    deadline = time.monotonic() + timeout
+    while remaining := [item.source for item in managed if os.path.lexists(item.source)]:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Immich ещё не удалил управляемые оригиналы: {remaining}")
+        time.sleep(POLL_INTERVAL)
+    for item in plan:
+        if item.external:
+            if file_stamp(item.source) != item.source_stamp:
+                raise RuntimeError(f"Исходник изменился: {item.source}")
+            item.source.unlink()
+        logger.info("Удалён оригинал %s", item.source)
+
+    for library_id in sorted(source_libraries):
+        api(f"libraries/{library_id}/scan", "POST")
+
+
+def move_album(args) -> None:
+    def api(endpoint, method="GET", payload=None):
+        return api_request(args.url, endpoint, args.api_key, method, payload)
+
+    target = args.target_dir.expanduser().resolve()
+    external_root = PATH_MAPPINGS["/external/"]
+    if not target.is_relative_to(external_root) or target == external_root:
+        raise ValueError(f"Каталог назначения должен находиться внутри {external_root}")
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"Путь назначения не является каталогом: {target}")
+    container_directory = "/external/" + target.relative_to(external_root).as_posix()
+
+    album = get_album_by_name(args.url, args.api_key, args.album)
+    album_id = album["id"]
+    user_id = api("users/me")["id"]
+    album_owner = album.get("ownerId") or album["albumUsers"][0]["user"]["id"]
+    if album_owner != user_id:
+        raise RuntimeError("Удаление исходного альбома требует ключа его владельца")
+    assets = get_album_assets(args.url, args.api_key, album_id)
+    snapshot = album_snapshot(assets)
+    if len(snapshot) != len(assets) or album.get("assetCount", len(assets)) != len(assets):
+        raise RuntimeError("Immich вернул неполный или неоднозначный список исходных ассетов")
+
+    libraries = api("libraries")
+    target_library = library_for_path(libraries, container_directory)
+    plan = plan_copies(api, assets, target, user_id)
+    source_libraries = {
+        library_for_path(libraries, "/external/" + item.source.relative_to(external_root).as_posix())["id"]
+        for item in plan if item.external
+    }
+
+    clone_name = f"[MOVED_{datetime.now():%Y%m%d-%H%M}] {args.album}"
+    logger.info("Исходный альбом %r (ID %s). Клон %r.", args.album, album_id, clone_name)
+    logger.info("Файлов к копированию: %d. Библиотека назначения: %s.", len(plan), target_library["id"])
+    if args.dry_run:
+        for item in plan:
+            logger.info("[DRY-RUN] %s -> %s", item.source, item.destination)
+        return
+
+    clone_id = api("albums", "POST", {"albumName": clone_name})["id"]
+    logger.info("Создан клон %r (ID %s)", clone_name, clone_id)
+    target.mkdir(parents=True, exist_ok=True)
+    copied_stamps = {}
+    for item in plan:
+        copy_original(item.source, item.destination)
+        stamp = file_stamp(item.destination)
+        if stamp[2] != item.source_stamp[2] or file_stamp(item.source) != item.source_stamp:
+            raise RuntimeError(f"Исходник изменился при копировании: {item.source}")
+        copied_stamps[item.destination] = stamp
+        logger.info("Скопирован %s -> %s", item.source, item.destination)
+
+    copies = {}
+    if plan:
+        api(f"libraries/{target_library['id']}/scan", "POST")
+        logger.info("Ожидание индексации копий в Immich")
+        copies = wait_for_copies(
+            args.url, args.api_key, plan, container_directory, target_library["id"], args.timeout
+        )
+        add_copies(api, clone_id, copies)
+    verify_clone(args.url, args.api_key, clone_id, copies)
+
+    logger.info("Проверен клон %r, файлов в альбоме: %d.", clone_name, len(copies))
+    logger.info("Подтверждение удалит старый альбом и %d исходных файлов. "
+                "Старые ассеты также исчезнут из других альбомов, где они использовались.", len(plan))
+    try:
+        confirmed = input("Для удаления введите ДА: ").strip() == "ДА"
+    except EOFError:
+        confirmed = False
+    if not confirmed:
+        logger.info("Удаление отменено. Клон сохранён под именем %r.", clone_name)
+        return
+
+    current = api(f"albums/{album_id}")
+    current_assets = get_album_assets(args.url, args.api_key, album_id)
+    if current["albumName"] != args.album or current.get("assetCount", len(current_assets)) != len(snapshot):
+        raise RuntimeError("Исходный альбом изменился после начала перемещения")
+    if album_snapshot(current_assets) != snapshot:
+        raise RuntimeError("Состав исходного альбома изменился после начала перемещения")
+    verify_clone(args.url, args.api_key, clone_id, copies)
+    for item in plan:
+        source_changed = file_stamp(item.source) != item.source_stamp
+        copy_changed = file_stamp(item.destination) != copied_stamps[item.destination]
+        if source_changed or copy_changed:
+            raise RuntimeError(f"Файл изменился после копирования: {item.source} -> {item.destination}")
+
+    logger.info("Удаление подтверждено. Исходный альбом ID %s, клон ID %s.", album_id, clone_id)
+    remove_originals(api, plan, source_libraries, args.timeout)
+    api(f"albums/{album_id}", "DELETE")
+    logger.info("Удалён исходный альбом ID %s", album_id)
+    renamed = api(f"albums/{clone_id}", "PUT", {"albumName": args.album})
+    if renamed["albumName"] != args.album:
+        raise RuntimeError(f"Immich не подтвердил переименование клона ID {clone_id}")
+    logger.info("Перемещение завершено. Альбом %r (ID %s).", args.album, clone_id)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Переместить альбом Immich внутри датасета archive.")
+    parser.add_argument("album", help="Точное название исходного альбома")
+    parser.add_argument("target_dir", type=Path, help="Каталог назначения внутри /mnt/nas/archive/custom")
+    parser.add_argument("--log-file", required=True, type=Path, help="Путь к журналу перемещения")
+    parser.add_argument("--url", default=os.environ.get("IMMICH_URL", DEFAULT_IMMICH_URL), help="URL Immich")
+    parser.add_argument("--api-key", default=os.environ.get("IMMICH_API_KEY"), help="Ключ доступа Immich")
+    parser.add_argument("--timeout", type=int, default=900, help="Лимит ожидания фоновой операции в секундах")
+    parser.add_argument("--dry-run", action="store_true", help="Записать план без копирования и изменений в Immich")
+    args = parser.parse_args()
+    if not args.api_key or args.timeout <= 0:
+        parser.error("нужны API-ключ (--api-key или IMMICH_API_KEY) и положительный --timeout")
+
+    try:
+        setup_logging(Path("."), args.log_file.expanduser().absolute())
+        move_album(args)
+    except KeyboardInterrupt:
+        logger.warning("Перемещение прервано. Проверьте последние операции в журнале.")
+        return 130
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
+        logger.error("Ошибка перемещения: %s", exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

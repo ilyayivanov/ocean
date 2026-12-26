@@ -96,7 +96,8 @@ def api_request(base_url: str, endpoint: str, api_key: str, method: str = "GET",
     req.add_unredirected_header("x-api-key", api_key)
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.load(resp)
+            body = resp.read()
+            return json.loads(body) if body else None
     except urllib.error.HTTPError as e:
         e.close()
         raise RuntimeError(f"HTTP {e.code} при запросе {endpoint}") from e
@@ -187,18 +188,20 @@ def export_originals(assets: list, directory: Path, *, dry_run: bool) -> int:
     return int(errors > 0)
 
 
-def get_album_assets(base_url: str, api_key: str, album_id: str) -> list:
-    """Получает список всех медиафайлов альбома с учетом пагинации."""
-    assets = []
+def search_assets(base_url: str, api_key: str, filters: dict):
+    """Перебирает страницы результатов поиска Immich."""
     page = 1
     while True:
-        payload = {"albumIds": [album_id], "page": page, "size": 250}
+        payload = {**filters, "page": page, "size": 250}
         res = api_request(base_url, "search/metadata", api_key, method="POST", payload=payload)["assets"]
-        assets.extend(res["items"])
+        yield from res["items"]
         if not res.get("nextPage"):
-            break
+            return
         page += 1
-    return assets
+
+
+def get_album_assets(base_url: str, api_key: str, album_id: str) -> list:
+    return list(search_assets(base_url, api_key, {"albumIds": [album_id]}))
 
 
 def index_directory(search_dir: Path) -> dict[str, list[Path]]:
