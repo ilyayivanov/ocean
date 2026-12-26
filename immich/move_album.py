@@ -263,6 +263,22 @@ def remove_originals(api, plan: list[PlannedCopy], source_libraries: set[str], t
         api(f"libraries/{library_id}/scan", "POST")
 
 
+def album_directory(assets: list, album_name: str) -> Path:
+    if not assets:
+        raise RuntimeError(f"Целевой альбом {album_name!r} пуст. Невозможно определить каталог.")
+
+    directories = set()
+    for asset in assets:
+        original_path = asset.get("originalPath")
+        if not original_path or not (path := map_container_path(original_path)).is_absolute():
+            raise RuntimeError(f"Не удалось определить путь ассета {asset['id']} в целевом альбоме")
+        directories.add(path.parent.resolve())
+    if len(directories) != 1:
+        paths = ", ".join(str(path) for path in sorted(directories))
+        raise RuntimeError(f"Целевой альбом {album_name!r} содержит файлы из нескольких каталогов: {paths}")
+    return directories.pop()
+
+
 def move_album(args) -> None:
     def api(endpoint, method="GET", payload=None):
         return api_request(args.url, endpoint, args.api_key, method, payload)
@@ -271,9 +287,9 @@ def move_album(args) -> None:
     album = get_album_by_name(albums, args.album, role="исходного")
     album_id = album["id"]
 
+    target = args.target_dir
     existing_ids = None
     if args.target_album is None:
-        target = args.target_dir.expanduser().resolve()
         destination_name = f"[MOVED_{datetime.now():%Y%m%d-%H%M}] {args.album}"
         destination_id = None
     else:
@@ -287,20 +303,10 @@ def move_album(args) -> None:
         if (len(existing_ids) != len(destination_assets)
                 or destination.get("assetCount", len(destination_assets)) != len(destination_assets)):
             raise RuntimeError(f"Immich вернул неполный или неоднозначный список ассетов альбома {destination_name!r}")
-        if not destination_assets:
-            raise RuntimeError(f"Целевой альбом {destination_name!r} пуст. Невозможно определить каталог.")
+        if target is None:
+            target = album_directory(destination_assets, destination_name)
 
-        directories = set()
-        for asset in destination_assets:
-            original_path = asset.get("originalPath")
-            if not original_path or not (path := map_container_path(original_path)).is_absolute():
-                raise RuntimeError(f"Не удалось определить путь ассета {asset['id']} в целевом альбоме")
-            directories.add(path.parent.resolve())
-        if len(directories) != 1:
-            paths = ", ".join(str(path) for path in sorted(directories))
-            raise RuntimeError(f"Целевой альбом {destination_name!r} содержит файлы из нескольких каталогов: {paths}")
-        target = directories.pop()
-
+    target = target.expanduser().resolve()
     external_root = PATH_MAPPINGS["/external/"]
     if not target.is_relative_to(external_root) or target == external_root:
         raise ValueError(f"Каталог назначения должен находиться внутри {external_root}")
@@ -402,9 +408,11 @@ def move_album(args) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Переместить альбом Immich внутри датасета archive.")
     parser.add_argument("album", help="Точное название исходного альбома")
-    destination = parser.add_mutually_exclusive_group(required=True)
-    destination.add_argument("--target-dir", type=Path, help="Каталог назначения при создании нового альбома")
-    destination.add_argument("--target-album", help="Точное имя существующего альбома с файлами из одного каталога")
+    parser.add_argument("--target-dir", type=Path, help="Каталог назначения для копий")
+    parser.add_argument(
+        "--target-album",
+        help="Точное имя существующего альбома. Без --target-dir каталог определяется по его файлам",
+    )
     parser.add_argument("--log-file", required=True, type=Path, help="Путь к журналу перемещения")
     parser.add_argument(
         "--url",
@@ -415,6 +423,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=900, help="Лимит ожидания фоновой операции в секундах")
     parser.add_argument("--dry-run", action="store_true", help="Записать план без копирования и изменений в Immich")
     args = parser.parse_args()
+    if args.target_dir is None and args.target_album is None:
+        parser.error("укажите --target-dir, --target-album или оба параметра")
     args.api_key = os.environ.get("IMMICH_API_KEY") or args.api_key
     if not args.api_key or args.timeout <= 0:
         parser.error("нужны API-ключ (--api-key или IMMICH_API_KEY) и положительный --timeout")
