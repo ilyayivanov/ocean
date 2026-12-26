@@ -71,14 +71,13 @@ def api_request(base_url: str, endpoint: str, api_key: str, method: str = "GET",
         raise RuntimeError(f"Ошибка сети при запросе {endpoint}: {exc.reason}") from exc
 
 
-def get_album_by_name(base_url: str, api_key: str, album_name: str) -> dict:
-    albums = api_request(base_url, "albums", api_key)
+def get_album_by_name(albums: list, album_name: str, *, role: str) -> dict:
     matched = [album for album in albums if album.get("albumName") == album_name]
     if not matched:
-        raise RuntimeError(f"Альбом с именем {album_name!r} не найден.")
+        raise RuntimeError(f"Имя {role} альбома {album_name!r} не найдено.")
     if len(matched) > 1:
         ids = ", ".join(album["id"] for album in matched)
-        raise RuntimeError(f"Несколько альбомов с именем {album_name!r} (ID: {ids}).")
+        raise RuntimeError(f"Имя {role} альбома {album_name!r} не уникально (ID: {ids}).")
     return matched[0]
 
 
@@ -259,16 +258,20 @@ def move_album(args) -> None:
     def api(endpoint, method="GET", payload=None):
         return api_request(args.url, endpoint, args.api_key, method, payload)
 
+    albums = api("albums")
+    album = get_album_by_name(albums, args.album, role="исходного")
+    album_id = album["id"]
+
     existing_ids = None
     if args.target_album is None:
         target = args.target_dir.expanduser().resolve()
         destination_name = f"[MOVED_{datetime.now():%Y%m%d-%H%M}] {args.album}"
         destination_id = None
     else:
-        destination = get_album_by_name(args.url, args.api_key, args.target_album)
+        destination = get_album_by_name(albums, args.target_album, role="целевого")
         destination_id = destination["id"]
         destination_name = destination["albumName"]
-        if destination_name == args.album:
+        if destination_id == album_id:
             raise RuntimeError("Исходный и целевой альбомы совпадают")
         destination_assets = get_album_assets(args.url, args.api_key, destination_id)
         existing_ids = {asset["id"] for asset in destination_assets}
@@ -297,8 +300,6 @@ def move_album(args) -> None:
     container_directory = "/external/" + target.relative_to(external_root).as_posix()
 
     setup_logging(args.log_file.expanduser().absolute())
-    album = get_album_by_name(args.url, args.api_key, args.album)
-    album_id = album["id"]
     user_id = api("users/me")["id"]
     album_owner = album.get("ownerId") or album["albumUsers"][0]["user"]["id"]
     if album_owner != user_id:
