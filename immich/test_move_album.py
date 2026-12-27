@@ -184,7 +184,7 @@ class MoveTest(unittest.TestCase):
         self.dest.mkdir(parents=True)
         self.api = FakeImmich(self.root)
         self.api.add_asset("one", "/data/library/one.jpg", b"one", filename="photo.jpg")
-        self.api.add_asset("two", "/data/library/two.jpg", b"two", filename="photo.jpg")
+        self.api.add_asset("two", "/data/library/two.jpg", b"two", filename="second.jpg")
         self.api.add_album("source", "С телефона", ["one", "two"], "one")
         self.api.add_asset("existing", "/external/previous.jpg", b"existing")
         self.api.add_album("target", "Семейный архив", ["existing"], "existing")
@@ -213,20 +213,26 @@ class MoveTest(unittest.TestCase):
         return [payload["ids"] for method, endpoint, payload in self.api.mutations
                 if (method, endpoint) == ("DELETE", "assets")]
 
-    def test_move_preserves_album_id_name_and_cover_and_plans_collisions(self):
-        (self.dest / "photo.jpg").write_bytes(b"existing destination")
+    def test_move_preserves_album_id_name_cover_and_filenames(self):
         result = self.run_move(self.new())
         self.assertEqual(result["album"], "source")
         album = self.api.albums["source"]
         self.assertEqual(album["albumName"], "С телефона")
-        self.assertEqual(set(album["members"]), {"copy:photo (2).jpg", "copy:photo (3).jpg"})
-        self.assertEqual(album["albumThumbnailAssetId"], "copy:photo (2).jpg")
-        self.assertEqual((self.dest / "photo.jpg").read_bytes(), b"existing destination")
-        self.assertEqual((self.dest / "photo (2).jpg").read_bytes(), b"one")
-        self.assertEqual((self.dest / "photo (3).jpg").read_bytes(), b"two")
+        self.assertEqual(set(album["members"]), {"copy:photo.jpg", "copy:second.jpg"})
+        self.assertEqual(album["albumThumbnailAssetId"], "copy:photo.jpg")
+        self.assertEqual((self.dest / "photo.jpg").read_bytes(), b"one")
+        self.assertEqual((self.dest / "second.jpg").read_bytes(), b"two")
         mutations = self.api.mutations[:]
         self.assertEqual(self.run_move(), result)
         self.assertEqual(mutations, self.api.mutations)
+
+    def test_filename_collision_stops_without_renaming(self):
+        path = self.dest / "photo.jpg"
+        path.write_bytes(b"existing destination")
+        with self.assertRaisesRegex(mover.MoveError, "Имя назначения занято"):
+            self.new()
+        self.assertEqual(list(self.dest.iterdir()), [path])
+        self.assertEqual(self.api.mutations, [])
 
     def test_merge_and_recover_lost_album_removal_response(self):
         self.api.fail_after = ("DELETE", "albums/source")
@@ -234,38 +240,51 @@ class MoveTest(unittest.TestCase):
             self.run_move(self.new(merge=True))
         self.assertEqual(self.run_move(confirm=False)["album"], "target")
         self.assertNotIn("source", self.api.albums)
-        self.assertEqual(set(self.api.albums["target"]["members"]), {"existing", "copy:photo.jpg", "copy:photo (2).jpg"})
+        self.assertEqual(set(self.api.albums["target"]["members"]), {"existing", "copy:photo.jpg", "copy:second.jpg"})
         self.assertEqual(self.api.albums["target"]["albumThumbnailAssetId"], "existing")
 
-    def test_refusal_then_detect_copy_damage_of_unchanged_size(self):
+    def test_copy_with_same_name_and_size_passes_without_reading_content(self):
         with self.assertRaisesRegex(mover.MoveError, "Подтверждение"):
             self.run_move(self.new(), confirm=False)
         path = self.dest / "photo.jpg"
         path.write_bytes(b"ONE")
-        with self.assertRaisesRegex(mover.MoveError, "SHA-256"):
+        with patch.object(Path, "open", side_effect=AssertionError("файл открыт для проверки")):
+            self.run_move()
+        self.assertEqual(path.read_bytes(), b"ONE")
+
+    def test_copy_with_wrong_size_or_name_blocks_deletion(self):
+        with self.assertRaisesRegex(mover.MoveError, "Подтверждение"):
+            self.run_move(self.new(), confirm=False)
+        path = self.dest / "photo.jpg"
+        path.write_bytes(b"wrong size")
+        with self.assertRaisesRegex(mover.MoveError, "Размер файла"):
+            self.run_move()
+        path.write_bytes(b"one")
+        path.rename(self.dest / "renamed.jpg")
+        with self.assertRaisesRegex(mover.MoveError, "Файл недоступен"):
             self.run_move()
         self.assertEqual(self.deletes(), [])
-        path.write_bytes(b"one")
-        self.run_move()
 
-    def test_new_shared_album_after_confirmation_blocks_deletion(self):
-        def confirm(_):
-            self.api.add_album("other", "Общий альбом", ["one"], owner="someone else")
-            return True
+    def test_original_membership_and_copy_metadata_do_not_block_deletion(self):
+        scan = self.api.scan
 
-        with self.assertRaisesRegex(mover.MoveError, "Общий альбом"):
-            self.run_move(self.new(), confirm=confirm)
-        self.assertEqual(self.deletes(), [])
-        self.api.albums.pop("other")
-        self.run_move(confirm=False)
+        def scan_with_different_metadata():
+            scan()
+            self.api.assets["copy:photo.jpg"].update(
+                ownerId="someone else", type="VIDEO", exifInfo={"fileSizeInByte": 0}
+            )
 
-    def test_index_timeout_can_resume(self):
-        self.api.indexing = False
-        with self.assertRaisesRegex(mover.MoveError, "индексация"):
+        self.api.add_album("other", "Общий альбом", ["one"], owner="someone else")
+        with patch.object(self.api, "scan", side_effect=scan_with_different_metadata):
             self.run_move(self.new())
-        self.assertEqual(self.deletes(), [])
-        self.api.indexing = True
-        self.run_move()
+        self.assertEqual(self.deletes(), [["one", "two"]])
+
+    def test_index_timeout_does_not_block_completed_file_copy(self):
+        self.api.indexing = False
+        result = self.run_move(self.new())
+        self.assertEqual(result["copied_assets"], 0)
+        self.assertEqual(self.deletes(), [["one", "two"]])
+        self.assertEqual((self.dest / "photo.jpg").read_bytes(), b"one")
 
     def test_resume_after_partial_staging_copy(self):
         def partial(_, outgoing):
@@ -320,12 +339,13 @@ class MoveTest(unittest.TestCase):
         self.api.add_asset("motion", "/data/encoded-video/motion-MP.mp4", b"motion",
                            kind="VIDEO", visibility="hidden")
         self.api.assets["two"]["livePhotoVideoId"] = "motion"
-        self.api.embedded["photo (2).jpg"] = b"motion"
+        self.api.embedded["second.jpg"] = b"motion"
         self.api.disk("/data/library/one.jpg.xmp").write_bytes(b"xmp")
         self.run_move(self.new())
         self.assertEqual((self.dest / "photo.jpg.xmp").read_bytes(), b"xmp")
         self.assertEqual(self.api.assets["copy:photo.jpg"]["livePhotoVideoId"], "copy:live.mov")
-        self.assertEqual(self.api.assets["copy:photo (2).jpg"]["livePhotoVideoId"], "extracted")
+        self.assertEqual(self.api.assets["copy:second.jpg"]["livePhotoVideoId"], "extracted")
+        self.assertEqual((self.dest / "motion-MP.mp4").read_bytes(), b"motion")
         self.assertEqual(self.deletes(), [["one", "two"]])
         self.assertFalse(self.api.disk("/data/library/one.jpg.xmp").exists())
 
@@ -360,7 +380,7 @@ class MoveTest(unittest.TestCase):
                 patch.object(mover.logging, "basicConfig"), \
                 patch.dict(os.environ, {"IMMICH_API_KEY": "fixture"}), self.assertLogs(mover.LOG) as output:
             self.assertEqual(mover.main(), 0)
-        self.assertIn("photo (2).jpg", "\n".join(output.output))
+        self.assertIn("second.jpg", "\n".join(output.output))
         self.assertEqual(list(self.dest.iterdir()), [])
         self.assertEqual(self.api.mutations, [])
         self.assertFalse(self.path.exists())
@@ -408,21 +428,15 @@ class MoveTest(unittest.TestCase):
             with patch.object(mover.sys, "stdin", stream), patch.object(mover.sys, "stdout", StringIO()):
                 self.assertFalse(mover.confirm(0.01))
 
-    def test_other_album_checked_again_before_second_batch(self):
-        delete = self.api.delete_asset
-
-        def delete_then_share(asset_id):
-            delete(asset_id)
-            self.api.add_album("other", "Общий альбом", ["two"], owner="someone else")
-
-        with patch.object(mover, "BATCH_SIZE", 1):
-            with patch.object(self.api, "delete_asset", side_effect=delete_then_share):
-                with self.assertRaisesRegex(mover.MoveError, "Общий альбом"):
-                    self.run_move(self.new())
-            self.assertEqual(self.deletes(), [["one"]])
-            self.api.albums.pop("other")
-            self.run_move(confirm=False)
-        self.assertEqual(self.deletes(), [["one"], ["two"]])
+    def test_resume_old_journal_uses_saved_size(self):
+        plan = self.new()
+        for asset in plan["assets"].values():
+            for file in asset["files"]:
+                file["fingerprint"] = {"size": file.pop("size"), "sha256": "unused"}
+        with mover.Journal.open(self.path, plan):
+            pass
+        self.run_move()
+        self.assertEqual(self.deletes(), [["one", "two"]])
 
 
 if __name__ == "__main__":

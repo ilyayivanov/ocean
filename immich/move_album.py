@@ -3,7 +3,6 @@
 import argparse
 from contextlib import closing, contextmanager
 import fcntl
-import hashlib
 import http.client
 import json
 import logging
@@ -34,6 +33,10 @@ LOG = logging.getLogger("immich.move_album")
 
 
 class MoveError(RuntimeError):
+    pass
+
+
+class WaitTimeout(MoveError):
     pass
 
 
@@ -156,7 +159,7 @@ class Immich:
             pass
         finally:
             self.deadline = None
-        raise MoveError(f"Истёк лимит ожидания: {description}")
+        raise WaitTimeout(f"Истёк лимит ожидания: {description}")
 
 
 def checked_path(path):
@@ -180,27 +183,22 @@ def file_info(path):
     return info
 
 
-def fingerprint(path):
+def file_size(path):
     info = file_info(path)
     if info is None:
         raise MoveError(f"Файл недоступен: {path}")
-    digest = hashlib.sha256()
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-        after = os.fstat(stream.fileno())
-    current = file_info(path)
-    def stamp(entry):
-        return entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns
-
-    if current is None or stamp(info) != stamp(after) or stamp(info) != stamp(current):
-        raise MoveError(f"Файл изменился во время чтения: {path}")
-    return {"size": info.st_size, "sha256": digest.hexdigest()}
+    return info.st_size
 
 
-def verify_file(path, expected):
-    if fingerprint(path) != expected:
-        raise MoveError(f"Размер или SHA-256 не совпадает с планом: {path}")
+def planned_size(file):
+    if "size" in file:
+        return file["size"]
+    return file["fingerprint"]["size"]  # Журналы, созданные до упрощения проверки.
+
+
+def verify_file(path, size):
+    if file_size(path) != size:
+        raise MoveError(f"Размер файла не совпадает с планом: {path}")
 
 
 def archive_roots():
@@ -228,12 +226,6 @@ def external_path(path):
     return str(Path("/external") / path.relative_to(ARCHIVE_ROOT / "custom"))
 
 
-def motion_path(asset):
-    path = Path(asset["originalPath"])
-    return (path.is_relative_to("/data/encoded-video")
-            and path.name == f"{asset['id']}-MP.mp4")
-
-
 def get_album_by_name(albums, name):
     matches = [album for album in albums if album["albumName"] == name]
     if len(matches) != 1:
@@ -250,38 +242,19 @@ def album_owner(album):
     return owners[0]
 
 
-def asset_snapshot(asset):
-    return {key: asset.get(key) for key in ("originalPath", "livePhotoVideoId", "ownerId", "libraryId", "type")}
-
-
-def read_album(api, album_id, user, *, allow_missing=False):
+def read_album(api, album_id, user):
     album = api.optional("albums", album_id)
     if album is None:
-        if allow_missing:
-            return None
         raise MoveError(f"Альбом {album_id} недоступен")
     if album_owner(album) != user:
         raise MoveError(f"Требуется ключ владельца альбома {album['albumName']!r}")
-    assets = list(api.search({"albumIds": [album_id]}))
-    members = {asset["id"]: asset_snapshot(asset) for asset in assets}
-    if len(members) != len(assets) or album["assetCount"] != len(members):
-        raise MoveError(f"Неполный или изменившийся состав альбома {album['albumName']!r}")
     return {
         "id": album_id, "name": album["albumName"], "cover": album.get("albumThumbnailAssetId"),
-        "members": members,
     }
 
 
-def check_memberships(api, ids, allowed):
-    conflicts = {}
-    for asset_id in ids:
-        query = urllib.parse.urlencode({"assetId": asset_id})
-        for album in api.request(f"albums?{query}"):
-            if album["id"] not in allowed:
-                conflicts[album["id"]] = album["albumName"]
-    if conflicts:
-        names = ", ".join(f"{name!r} ({album_id})" for album_id, name in sorted(conflicts.items()))
-        raise MoveError(f"Ассеты используются в других альбомах: {names}")
+def album_assets(api, album_id):
+    return {asset["id"]: asset for asset in api.search({"albumIds": [album_id]})}
 
 
 def library_for(api, directory, user):
@@ -316,32 +289,17 @@ def sidecar_for(path, directory_entries):
     return checked_path(sidecar)
 
 
-def available_path(directory, filename, reserved, has_sidecar):
-    original = directory / filename
-    path = original
-    number = 2
-    while True:
-        name = path.name.casefold()
-        full_sidecar = name + ".xmp"
-        stem_sidecar = path.stem.casefold() + ".xmp"
-        if not {name, full_sidecar, stem_sidecar} & reserved:
-            reserved.add(name)
-            if has_sidecar:
-                reserved.add(full_sidecar)
-            return path
-        path = directory / f"{original.stem} ({number}){original.suffix}"
-        number += 1
-
-
-def check_motion_owners(api, parents):
-    if not parents:
-        return
-    # Скрытые и архивные фото также могут ссылаться на видео.
-    for visibility in ("timeline", "archive", "hidden"):
-        for photo in api.search({"isMotion": True, "visibility": visibility}):
-            video_id = photo.get("livePhotoVideoId")
-            if video_id in parents and photo["id"] != parents[video_id]:
-                raise MoveError(f"Видео Live/Motion Photo {video_id} связано с несколькими фото")
+def reserve_path(directory, filename, reserved, has_sidecar):
+    path = directory / filename
+    name = path.name.casefold()
+    full_sidecar = name + ".xmp"
+    stem_sidecar = path.stem.casefold() + ".xmp"
+    if {name, full_sidecar, stem_sidecar} & reserved:
+        raise MoveError(f"Имя назначения занято: {path}")
+    reserved.add(name)
+    if has_sidecar:
+        reserved.add(full_sidecar)
+    return path
 
 
 def make_plan(api, album_name, target_name, target_dir, user):
@@ -362,69 +320,47 @@ def make_plan(api, album_name, target_name, target_dir, user):
         raise MoveError("Исходный и целевой альбомы совпадают")
     source = read_album(api, source_id, user)
     target = read_album(api, target_id, user) if target_id else None
-    if source["name"] != album_name or (target and target["name"] != target_name):
-        raise MoveError("Имя альбома изменилось во время подготовки")
-    if not source["members"]:
+    members = album_assets(api, source_id)
+    if not members:
         raise MoveError("Исходный альбом пуст")
+    source["members"] = list(members)
     library_id = library_for(api, directory, user)
 
     assets = {}
-    pending = list(source["members"])
-    scheduled = set(pending)
-    filenames = {}
+    pending = list(members)
     parents = {}
-    for asset_id in pending:
-        asset = api.request(f"assets/{asset_id}")
-        snapshot = asset_snapshot(asset)
-        if asset["id"] != asset_id or asset["ownerId"] != user or asset.get("isTrashed") or asset.get("isOffline"):
-            raise MoveError(f"Исходный ассет недоступен владельцу: {asset_id}")
-        if asset_id in source["members"] and snapshot != source["members"][asset_id]:
-            raise MoveError(f"Исходный ассет изменился: {asset_id}")
-        assets[asset_id] = {"snapshot": snapshot, "files": [], "embedded": motion_path(asset)}
-        filenames[asset_id] = asset.get("originalFileName")
-        source_path(asset["originalPath"])
-        video_id = asset.get("livePhotoVideoId")
-        if video_id:
-            if video_id in parents or video_id == asset_id or asset["type"] != "IMAGE":
-                raise MoveError(f"Неоднозначная связь Live/Motion Photo: {asset_id}")
-            parents[video_id] = asset_id
-            if video_id not in scheduled:
-                pending.append(video_id)
-                scheduled.add(video_id)
-
-    for video_id in parents:
-        if assets[video_id]["snapshot"]["type"] != "VIDEO" or video_id in source["members"]:
-            raise MoveError(f"Видео Live/Motion Photo должно быть отдельным связанным ассетом: {video_id}")
-    for asset_id, entry in assets.items():
-        if entry["embedded"] and asset_id not in parents:
-            raise MoveError(f"Не найдено фото для встроенного ролика: {asset_id}")
-    check_motion_owners(api, parents)
-
     reserved = {path.name.casefold() for path in directory.iterdir()} if directory.exists() else set()
     seen_sources = set()
     directory_entries = {}
-    for asset_id, entry in assets.items():
-        asset = entry["snapshot"]
+    for asset_id in pending:
+        asset = members.get(asset_id)
+        if asset is None:
+            asset = api.request(f"assets/{asset_id}")
+        video_id = asset.get("livePhotoVideoId")
+        if video_id:
+            if video_id in parents or video_id in members or asset_id in parents or video_id == asset_id:
+                raise MoveError(f"Неоднозначная связь Live/Motion Photo: {asset_id}")
+            parents[video_id] = asset_id
+            pending.append(video_id)
+
         path = source_path(asset["originalPath"])
-        filename = filenames[asset_id]
+        filename = asset.get("originalFileName")
         if not filename or filename in {".", ".."} or any(char in filename for char in "/\\\0"):
             filename = path.name
         sidecar = sidecar_for(path, directory_entries)
-        if entry["embedded"] and sidecar:
-            raise MoveError(f"Найден XMP у извлечённого ролика: {sidecar}")
-        dest = None if entry["embedded"] else available_path(directory, filename, reserved, bool(sidecar))
+        dest = reserve_path(directory, filename, reserved, bool(sidecar))
         files = [(path, dest)]
         if sidecar:
             files.insert(0, (sidecar, Path(str(dest) + ".xmp")))
+        entries = []
         for original, copy in files:
             if original in seen_sources:
                 raise MoveError(f"Несколько исходных ассетов используют файл {original}")
             seen_sources.add(original)
-            entry["files"].append({
-                "source": str(original), "destination": str(copy) if copy else None,
-                "fingerprint": fingerprint(original),
+            entries.append({
+                "source": str(original), "destination": str(copy), "size": file_size(original),
             })
-        entry["copy_path"] = external_path(dest) if dest else None
+        assets[asset_id] = {"files": entries, "copy_path": external_path(dest)}
 
     return {
         "server": api.url, "user": user, "operation": uuid.uuid4().hex,
@@ -549,10 +485,11 @@ def publish_file(journal, stage, index, file):
     temp = stage / str(index)
     copy_step = f"copy:{index}"
     publish_step = f"publish:{index}"
-    expected = file["fingerprint"]
+    expected = planned_size(file)
     if not journal.done(publish_step):
-        verify_file(source, expected)
-        if not journal.done(copy_step):
+        copy_done = journal.done(copy_step)
+        if not copy_done:
+            verify_file(source, expected)
             if file_info(dest) is not None:
                 raise MoveError(f"Имя назначения занято: {dest}")
             journal.start(copy_step, str(temp))
@@ -568,7 +505,8 @@ def publish_file(journal, stage, index, file):
             sync_directory(stage)
             journal.finish(copy_step)
         if file_info(dest) is None:
-            verify_file(temp, expected)
+            if copy_done:
+                verify_file(temp, expected)
             journal.start(publish_step, str(dest))
             os.link(temp, dest, follow_symlinks=False)
         elif (not journal.started(publish_step) or file_info(temp) is None
@@ -577,7 +515,8 @@ def publish_file(journal, stage, index, file):
         verify_file(dest, expected)
         sync_directory(dest.parent)
         journal.finish(publish_step)
-    verify_file(dest, expected)
+    else:
+        verify_file(dest, expected)
 
 
 def copy_files(journal):
@@ -612,14 +551,6 @@ def batches(ids):
         yield ids[start:start + BATCH_SIZE]
 
 
-def indexed_size(asset):
-    return (asset.get("exifInfo") or {}).get("fileSizeInByte")
-
-
-def is_available(asset):
-    return asset is not None and not asset.get("isOffline") and not asset.get("isTrashed")
-
-
 class Move:
     def __init__(self, api, journal):
         self.api = api
@@ -630,97 +561,41 @@ class Move:
         self.merge = self.plan["target"] is not None
         self.assets = self.plan["assets"]
         self.parents = self.plan["video_parents"]
-        self.allowed_albums = {self.source["id"], self.target["id"]}
         self.directory = Path(self.plan["directory"])
         self.delete_batches = list(batches(asset_id for asset_id in self.assets if asset_id not in self.parents))
 
-    def deletion_ids(self, has_step):
-        started = {
-            asset_id for index, batch in enumerate(self.delete_batches)
-            if has_step(f"delete:{index}") for asset_id in batch
-        }
-        return started | {video for video, parent in self.parents.items() if parent in started}
-
-    def verify_originals(self):
-        started = self.deletion_ids(self.journal.started)
-        finished = self.deletion_ids(self.journal.done)
-        active = set()
-        directory_entries = {}
-        for asset_id, entry in self.assets.items():
-            current = self.api.optional("assets", asset_id)
-            if asset_id in finished and current is not None:
-                raise MoveError(f"Удалённый оригинальный ассет снова доступен: {asset_id}")
-            if current is None or current.get("isTrashed"):
-                if asset_id not in started:
-                    raise MoveError(f"Оригинал исчез или попал в корзину до запроса удаления: {asset_id}")
-            else:
-                if not is_available(current) or asset_snapshot(current) != entry["snapshot"]:
-                    raise MoveError(f"Оригинальный ассет изменился: {asset_id}")
-                active.add(asset_id)
-                sidecar = sidecar_for(Path(entry["files"][-1]["source"]), directory_entries)
-                planned = Path(entry["files"][0]["source"]) if len(entry["files"]) == 2 else None
-                if sidecar != planned:
-                    raise MoveError(f"Состав XMP изменился для {asset_id}")
-            for file in entry["files"]:
-                path = Path(file["source"])
-                if asset_id in started and asset_id not in active:
-                    if file_info(path) is None:
-                        continue
-                    if asset_id in finished:
-                        raise MoveError(f"На месте удалённого оригинала появился файл: {path}")
-                verify_file(path, file["fingerprint"])
-        return active
-
-    def verify_copy_files(self):
-        for entry in self.assets.values():
-            for file in entry["files"]:
-                if file["destination"] is not None:
-                    verify_file(Path(file["destination"]), file["fingerprint"])
+    def verify_copy_files(self, ids, mapping):
+        names = set(os.listdir(checked_path(self.directory)))
+        for asset_id in ids:
+            for file in self.assets[asset_id]["files"]:
+                dest = file["destination"]
+                if dest is None:
+                    # Старый план мог полагаться на извлечение видео из фото в Immich.
+                    copy = mapping.get(asset_id)
+                    video = self.api.optional("assets", copy["id"]) if copy else None
+                    if video is None:
+                        raise MoveError(f"Недоступна копия ролика из старого плана: {file['source']}")
+                    path = source_path(video["originalPath"])
+                else:
+                    path = Path(dest)
+                    if path.name not in names:
+                        raise MoveError(f"Файл недоступен: {path}")
+                verify_file(path, planned_size(file))
 
     def find_indexed(self):
         expected = {entry["copy_path"]: asset_id for asset_id, entry in self.assets.items() if entry["copy_path"]}
         found = {}
         prefix = external_path(self.directory) + "/"
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        filters = {"originalPath": escaped, "libraryId": self.plan["library"], "withExif": True}
+        filters = {"originalPath": escaped, "libraryId": self.plan["library"]}
         for visibility in ("timeline", "archive", "hidden"):
             for asset in self.api.search({**filters, "visibility": visibility}):
-                path = asset.get("originalPath")
-                if path not in expected:
-                    continue
-                old_id = expected[path]
-                if old_id in found and found[old_id]["id"] != asset["id"]:
-                    raise MoveError(f"Несколько индексированных ассетов для {path}")
-                found[old_id] = asset
-        if set(found) != set(expected.values()):
-            return None
-        for old_id, asset in found.items():
-            if not self.validate_indexed(old_id, asset):
-                return None
-        return found
-
-    def validate_indexed(self, old_id, asset):
-        entry = self.assets[old_id]
-        if not is_available(asset):
-            return False
-        if (asset["id"] in self.assets or asset["ownerId"] != self.plan["user"]
-                or asset.get("libraryId") != self.plan["library"]
-                or asset["type"] != entry["snapshot"]["type"]):
-            raise MoveError(f"Некорректный ассет копии: {asset['id']}")
-        if entry["copy_path"] and asset["originalPath"] != entry["copy_path"]:
-            raise MoveError(f"Изменился путь ассета копии: {asset['id']}")
-        size = indexed_size(asset)
-        expected = entry["files"][-1]["fingerprint"]["size"]
-        if size is not None and int(size) != expected:
-            raise MoveError(f"Размер копии в метаданных Immich отличается: {asset['originalPath']}")
-        return size is not None
-
-    def verify_links(self, copies):
-        for old_id, copy in copies.items():
-            old_video = self.assets[old_id]["snapshot"]["livePhotoVideoId"]
-            expected = copies[old_video]["id"] if old_video else None
-            if copy.get("livePhotoVideoId") != expected:
-                raise MoveError(f"Не подтверждена связь Live/Motion Photo копии {copy['id']}")
+                old_id = expected.get(asset.get("originalPath"))
+                if old_id is not None:
+                    found.setdefault(old_id, asset)
+        if found.keys() == set(expected.values()):
+            return found
+        return None
 
     def index(self):
         if self.journal.done("index"):
@@ -733,36 +608,19 @@ class Move:
             for video_id, parent_id in self.parents.items():
                 photo = copies[parent_id]
                 linked_id = photo.get("livePhotoVideoId")
-                if self.assets[video_id]["embedded"]:
+                if video_id not in copies:
                     if not linked_id:
                         return None
                     video = self.api.optional("assets", linked_id)
-                    if video is None or not self.validate_indexed(video_id, video):
+                    if video is None:
                         return None
-                    if not motion_path(video):
-                        raise MoveError(f"Immich не извлёк отдельный ролик для {photo['id']}")
-                    verify_file(source_path(video["originalPath"]), self.assets[video_id]["files"][0]["fingerprint"])
                     copies[video_id] = video
-                else:
+                elif linked_id is None:
                     video = copies[video_id]
-                    if linked_id is not None and linked_id != video["id"]:
-                        raise MoveError(f"Immich связал копию фото с другим роликом: {photo['id']}")
-                    if linked_id is None:
-                        check_memberships(self.api, [video["id"]], set())
-                        check_motion_owners(self.api, {video["id"]: photo["id"]})
-                        step = f"link:{parent_id}"
-                        self.journal.start(step, [photo["id"], video["id"]])
-                        if self.journal.data(step) != [photo["id"], video["id"]]:
-                            raise MoveError("Изменились ID копий Live Photo")
-                        self.api.request(f"assets/{photo['id']}", "PUT", {"livePhotoVideoId": video["id"]})
-                        return None
-                    if self.journal.started(f"link:{parent_id}") and not self.journal.done(f"link:{parent_id}"):
-                        if self.journal.data(f"link:{parent_id}") != [photo["id"], video["id"]]:
-                            raise MoveError("Изменились ID копий Live Photo")
-                        self.journal.finish(f"link:{parent_id}", [photo["id"], video["id"]])
-            self.verify_links(copies)
-            if len({asset["id"] for asset in copies.values()}) != len(copies):
-                raise MoveError("Immich сопоставил несколько файлов одному ассету")
+                    step = f"link:{parent_id}"
+                    self.journal.start(step, [photo["id"], video["id"]])
+                    self.api.request(f"assets/{photo['id']}", "PUT", {"livePhotoVideoId": video["id"]})
+                    self.journal.finish(step, [photo["id"], video["id"]])
             return copies
 
         library_id = self.plan["library"]
@@ -770,107 +628,35 @@ class Move:
         if copies is None:
             self.journal.start("scan", library_id)
             self.api.request(f"libraries/{library_id}/scan", "POST")
-            copies = self.api.wait("индексация копий и связывание Live/Motion Photo", indexed_with_motion)
+            copies = self.api.wait("индексация копий", indexed_with_motion)
         self.journal.finish("scan", library_id)
-        mapping = {
-            old_id: {"id": asset["id"], "snapshot": asset_snapshot(asset)}
-            for old_id, asset in copies.items()
-        }
+        mapping = {old_id: {"id": asset["id"]} for old_id, asset in copies.items()}
         self.journal.finish("index", mapping)
         return mapping
 
-    def verify_index(self, mapping):
-        copies = {}
-        for old_id, saved in mapping.items():
-            copy = self.api.optional("assets", saved["id"])
-            if (not self.validate_indexed(old_id, copy) or copy["id"] != saved["id"]
-                    or asset_snapshot(copy) != saved["snapshot"]):
-                raise MoveError(f"Проиндексированная копия изменилась: {saved['id']}")
-            copies[old_id] = copy
-            if self.assets[old_id]["embedded"]:
-                verify_file(source_path(copy["originalPath"]), self.assets[old_id]["files"][0]["fingerprint"])
-        self.verify_links(copies)
-
-    def read_albums(self, active, mapping):
-        snapshots = [self.source, self.target] if self.merge else [self.source]
-        allowed_missing = self.deletion_ids(self.journal.started)
-        current_target = None
-        for saved in snapshots:
-            album_id = saved["id"]
-            may_remove = self.merge and saved == self.source and self.journal.started("remove-album")
-            current = read_album(self.api, album_id, self.plan["user"], allow_missing=may_remove)
-            if current is None:
-                if active:
-                    raise MoveError("Исходный альбом исчез до удаления оригиналов")
-                continue
-            if current["name"] != saved["name"]:
-                raise MoveError(f"Изменилось имя альбома {saved['name']!r}")
-            expected = {key: value for key, value in saved["members"].items() if key not in allowed_missing}
-            optional = {
-                key: value for key, value in saved["members"].items()
-                if key in allowed_missing and key in active
-            }
-            if album_id == self.target["id"]:
-                current_target = current
-                for index, batch in enumerate(batches(self.source["members"])):
-                    step = f"add:{index}"
-                    for old_id in batch:
-                        if self.journal.started(step):
-                            copy = mapping[old_id]
-                            (expected if self.journal.done(step) else optional)[copy["id"]] = copy["snapshot"]
-            actual = current["members"]
-            permitted = expected | optional
-            if any(actual.get(key) != value for key, value in expected.items()) or any(
-                permitted.get(key) != value for key, value in actual.items()
-            ):
-                raise MoveError(f"Изменился состав альбома {saved['name']!r}")
-        return current_target
-
-    def add_to_album(self, mapping, active):
+    def add_to_album(self, mapping):
         for index, batch in enumerate(batches(self.source["members"])):
             step = f"add:{index}"
             if self.journal.done(step):
                 continue
             ids = [mapping[asset_id]["id"] for asset_id in batch]
-            current = self.read_albums(active, mapping)
-            missing = [asset_id for asset_id in ids if asset_id not in current["members"]]
+            missing = ids
+            if self.journal.started(step):
+                current = album_assets(self.api, self.target["id"])
+                missing = [asset_id for asset_id in ids if asset_id not in current]
             self.journal.start(step, ids)
             if missing:
                 self.api.request(f"albums/{self.target['id']}/assets", "PUT", {"ids": missing})
-            current = self.read_albums(active, mapping)
-            if not set(ids) <= current["members"].keys():
-                raise MoveError(f"Immich не добавил все копии в альбом {self.target['name']!r}")
             self.journal.finish(step, ids)
 
-    def update_cover(self, mapping, active):
+    def update_cover(self, mapping):
         original = self.source["cover"]
-        if self.merge or original not in mapping:
+        if self.merge or original not in mapping or self.journal.done("cover"):
             return
         expected = mapping[original]["id"]
-        current = self.read_albums(active, mapping)["cover"]
-        if current == expected and self.journal.started("cover"):
-            if not self.journal.done("cover"):
-                self.journal.finish("cover", expected)
-            return
-        if current != original or self.journal.done("cover"):
-            raise MoveError("Обложка исходного альбома была изменена")
         self.journal.start("cover", expected)
         self.api.request(f"albums/{self.source['id']}", "PATCH", {"albumThumbnailAssetId": expected})
-        current = self.read_albums(active, mapping)["cover"]
-        if current != expected:
-            raise MoveError("Immich не подтвердил замену обложки")
         self.journal.finish("cover", expected)
-
-    def check_before_delete(self, mapping):
-        self.verify_copy_files()
-        self.verify_index(mapping)
-        active = self.verify_originals()
-        target = self.read_albums(active, mapping)
-        if self.journal.done("cover") and target["cover"] != self.journal.data("cover"):
-            raise MoveError("Обложка альбома изменилась после замены")
-        check_motion_owners(self.api, {video: photo for video, photo in self.parents.items() if video in active})
-        check_memberships(self.api, active, self.allowed_albums)
-        return active
 
     def delete_originals(self, mapping):
         for index, batch in enumerate(self.delete_batches):
@@ -878,13 +664,22 @@ class Move:
             if self.journal.done(step):
                 continue
             group = batch + [video for video, parent in self.parents.items() if parent in batch]
-            active = self.check_before_delete(mapping)
-            remaining = [asset_id for asset_id in batch if asset_id in active]
-            remaining.extend(
-                video for video in group if video in self.parents and video in active
-                and self.parents[video] not in active
-                and self.api.optional("assets", self.parents[video]) is None
-            )
+            self.verify_copy_files(group, mapping)
+            resumed = self.journal.started(step)
+            for asset_id in group:
+                for file in self.assets[asset_id]["files"]:
+                    path = Path(file["source"])
+                    if not resumed or file_info(path) is not None:
+                        verify_file(path, planned_size(file))
+
+            remaining = batch
+            if resumed:
+                remaining = [asset_id for asset_id in batch if self.api.optional("assets", asset_id) is not None]
+                remaining.extend(
+                    video for video in group if video in self.parents
+                    and self.parents[video] not in remaining
+                    and self.api.optional("assets", video) is not None
+                )
             if remaining:
                 check_folder_album_creator_stopped()
             self.journal.start(step, group)
@@ -892,62 +687,56 @@ class Move:
                 self.api.request("assets", "DELETE", {"ids": remaining, "force": True})
 
             def originals_gone():
-                return all(self.api.optional("assets", asset_id) is None for asset_id in group) and all(
+                return all(
                     file_info(Path(file["source"])) is None
                     for asset_id in group for file in self.assets[asset_id]["files"]
                 )
 
-            self.api.wait(f"исчезновение оригиналов и файлов партии {index + 1}", originals_gone)
+            self.api.wait(f"исчезновение файлов оригиналов партии {index + 1}", originals_gone)
             self.journal.finish(step, group)
 
-    def remove_empty_album(self, mapping):
-        self.check_before_delete(mapping)
+    def remove_empty_album(self):
         if self.journal.done("remove-album"):
-            if self.api.optional("albums", self.source["id"]) is not None:
-                raise MoveError("Удалённый исходный альбом снова стал доступен")
             return
-        source = read_album(self.api, self.source["id"], self.plan["user"],
-                            allow_missing=self.journal.started("remove-album"))
+        album_id = self.source["id"]
+        source = self.api.optional("albums", album_id)
         if source is not None:
-            if source["members"] or source["name"] != self.source["name"]:
-                raise MoveError("Исходный альбом изменился или не пуст")
+            if source["assetCount"]:
+                LOG.warning("Исходный альбом содержит другие ассеты и сохранён")
+                return
             check_folder_album_creator_stopped()
-            self.journal.start("remove-album", source["id"])
-            self.api.request(f"albums/{source['id']}", "DELETE")
-        self.api.wait("исчезновение пустого исходного альбома",
-                      lambda: self.api.optional("albums", self.source["id"]) is None)
-        self.journal.finish("remove-album", self.source["id"])
+            self.journal.start("remove-album", album_id)
+            self.api.request(f"albums/{album_id}", "DELETE")
+        self.journal.finish("remove-album", album_id)
 
     def run(self):
         journal = self.journal
         check_folder_album_creator_stopped()
         archive_roots()
-        if library_for(self.api, self.directory, self.plan["user"]) != self.plan["library"]:
-            raise MoveError("Внешняя библиотека назначения изменилась")
+        copy_files(journal)
 
+        try:
+            mapping = self.index()
+        except WaitTimeout as error:
+            mapping = {}
+            LOG.warning("%s. Копии можно проиндексировать позже и восстановить альбом.", error)
+
+        self.verify_copy_files(self.assets, mapping)
         if not journal.done("index"):
-            active = self.verify_originals()
-            self.read_albums(active, {})
-            check_memberships(self.api, active, self.allowed_albums)
-            copy_files(journal)
-            self.verify_copy_files()
-            check_folder_album_creator_stopped()
-        mapping = self.index()
-        active = self.check_before_delete(mapping)
+            journal.finish("index", mapping)
         if not journal.done("confirmed"):
             show_plan(self.plan)
             if not confirm(self.api.timeout):
                 raise MoveError("Удаление отложено. Подтверждение «ДА» не получено")
             journal.finish("confirmed", "ДА")
 
-        check_folder_album_creator_stopped()
-        self.add_to_album(mapping, active)
-        self.update_cover(mapping, active)
+        if mapping:
+            check_folder_album_creator_stopped()
+            self.add_to_album(mapping)
+            self.update_cover(mapping)
         self.delete_originals(mapping)
         if self.merge:
-            self.remove_empty_album(mapping)
-        else:
-            self.check_before_delete(mapping)
+            self.remove_empty_album()
         journal.finish("complete", {"album": self.target["id"], "copied_assets": len(mapping)})
 
 
@@ -1016,7 +805,6 @@ def main():
             user = api.request("users/me")["id"]
             plan = make_plan(api, args.album, args.target_album, args.target_dir, user)
             show_plan(plan, details=True)
-            check_memberships(api, plan["assets"], {plan["source"]["id"], (plan["target"] or plan["source"])["id"]})
             return 0
 
         path = local_journal(args.resume or args.journal or Path(f"/var/tmp/immich-move-{uuid.uuid4().hex}.sqlite3"))
