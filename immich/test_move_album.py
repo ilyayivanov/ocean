@@ -121,7 +121,15 @@ class FakeImmich(mover.Immich):
         elif endpoint.startswith("albums/") and endpoint.endswith("/assets"):
             album_id = endpoint.split("/")[1]
             members = self.albums[album_id]["members"]
-            members.extend(asset_id for asset_id in payload["ids"] if asset_id not in members)
+            if method == "DELETE":
+                result = []
+                for asset_id in payload["ids"]:
+                    present = asset_id in members
+                    if present:
+                        members.remove(asset_id)
+                    result.append({"id": asset_id, "success": present})
+            else:
+                members.extend(asset_id for asset_id in payload["ids"] if asset_id not in members)
         elif method == "PATCH":
             self.albums[endpoint.split("/")[1]].update(payload)
         elif endpoint.startswith("assets/") and method == "PUT":
@@ -144,6 +152,8 @@ class FakeImmich(mover.Immich):
         if self.fail_after == (method, endpoint):
             self.fail_after = None
             raise mover.MoveError("потерян ответ после выполнения запроса")
+        if method == "DELETE" and endpoint.endswith("/assets"):
+            return result
 
     def scan(self):
         for file in sorted((self.root / "custom" / "destination").iterdir()):
@@ -233,6 +243,38 @@ class MoveTest(unittest.TestCase):
             self.new()
         self.assertEqual(list(self.dest.iterdir()), [path])
         self.assertEqual(self.api.mutations, [])
+
+    def test_move_within_external_library_copies_xmp_and_rescans(self):
+        self.api.add_asset("archived", "/external/previous/photo.jpg", b"archived")
+        self.api.add_album("source", "С телефона", ["archived"], "archived")
+        xmp = self.api.disk("/external/previous/photo.jpg.xmp")
+        xmp.write_bytes(b"xmp")
+        plan = self.new()
+        self.assertTrue(xmp.exists())
+        self.assertEqual(self.api.mutations, [])
+
+        self.run_move(plan)
+
+        self.assertEqual((self.dest / "photo.jpg").read_bytes(), b"archived")
+        self.assertEqual((self.dest / "photo.jpg.xmp").read_bytes(), b"xmp")
+        self.assertFalse(self.api.disk("/external/previous/photo.jpg").exists())
+        self.assertFalse(xmp.exists())
+        self.assertEqual(self.api.albums["source"]["members"], ["copy:photo.jpg"])
+        self.assertEqual(self.api.albums["source"]["albumThumbnailAssetId"], "copy:photo.jpg")
+        self.assertEqual(self.deletes(), [])
+        self.assertEqual(self.api.mutations[-1], ("POST", "libraries/library/scan", None))
+
+    def test_resume_external_move_after_lost_album_update_response(self):
+        self.api.add_asset("archived", "/external/previous/old.jpg", b"archived")
+        self.api.albums["source"]["members"].append("archived")
+        self.api.fail_after = ("DELETE", "albums/source/assets")
+        with self.assertRaisesRegex(mover.MoveError, "потерян ответ"):
+            self.run_move(self.new(merge=True))
+        self.assertFalse(self.api.disk("/external/previous/old.jpg").exists())
+        self.assertEqual(self.run_move()["album"], "target")
+        self.assertNotIn("source", self.api.albums)
+        self.assertIn("copy:old.jpg", self.api.albums["target"]["members"])
+        self.assertEqual(self.deletes(), [["one", "two"]])
 
     def test_merge_and_recover_lost_album_removal_response(self):
         self.api.fail_after = ("DELETE", "albums/source")
@@ -372,24 +414,35 @@ class MoveTest(unittest.TestCase):
         scans = [operation for operation in self.api.mutations if operation[:2] == ("POST", "libraries/library/scan")]
         self.assertEqual(len(scans), 1)
 
-    def test_dry_run_neither_writes_journal_nor_modifies_archive_or_api(self):
+    def test_default_and_explicit_dry_run_leave_archive_and_api_unchanged(self):
         self.docker.return_value.stdout = "auto-album\tsalvoxia/immich-folder-album-creator:latest\n"
         args = ["move_album.py", "С телефона", "--target-dir", "destination",
-                "--journal", str(self.path), "--dry-run"]
-        with patch.object(mover, "Immich", return_value=self.api), patch.object(mover.sys, "argv", args), \
-                patch.object(mover.logging, "basicConfig"), \
-                patch.dict(os.environ, {"IMMICH_API_KEY": "fixture"}), self.assertLogs(mover.LOG) as output:
-            self.assertEqual(mover.main(), 0)
-        self.assertIn("second.jpg", "\n".join(output.output))
+                "--journal", str(self.path)]
+        for mode in ([], ["--dry-run"]):
+            with self.subTest(mode=mode), patch.object(mover, "Immich", return_value=self.api), \
+                    patch.object(mover.sys, "argv", args + mode), patch.object(mover.logging, "basicConfig"), \
+                    patch.dict(os.environ, {"IMMICH_API_KEY": "fixture"}), self.assertLogs(mover.LOG) as output:
+                self.assertEqual(mover.main(), 0)
+            self.assertIn("second.jpg", "\n".join(output.output))
         self.assertEqual(list(self.dest.iterdir()), [])
         self.assertEqual(self.api.mutations, [])
         self.assertFalse(self.path.exists())
         self.assertFalse(self.path.with_name(self.path.name + ".log").exists())
         self.docker.assert_not_called()
 
+    def test_resume_requires_exact_apply_flag(self):
+        args = ["move_album.py", "--resume", str(self.path)]
+        for invalid in ([], ["--appl"], ["--aply"], ["--dry-run"], ["--apply", "--dry-run"]):
+            with self.subTest(flags=invalid), patch.object(mover.sys, "argv", args + invalid), \
+                    patch.object(mover.sys, "stderr", StringIO()), patch.object(mover, "host_lock") as lock:
+                with self.assertRaises(SystemExit) as error:
+                    mover.main()
+                self.assertEqual(error.exception.code, 2)
+                lock.assert_not_called()
+
     def test_running_creator_blocks_new_cli_operation_before_api_or_journal(self):
         self.docker.return_value.stdout = "auto-album\tsalvoxia/immich-folder-album-creator:latest\n"
-        args = ["move_album.py", "С телефона", "--target-dir", "destination", "--journal", str(self.path)]
+        args = ["move_album.py", "С телефона", "--target-dir", "destination", "--journal", str(self.path), "--apply"]
         with patch.object(mover, "Immich") as api, patch.object(mover.sys, "argv", args), \
                 patch.object(mover.logging, "basicConfig"), patch.object(mover, "LOCK_PATH", self.path.with_suffix(".lock")), \
                 patch.dict(os.environ, {"IMMICH_API_KEY": "fixture"}), self.assertLogs(mover.LOG) as output:

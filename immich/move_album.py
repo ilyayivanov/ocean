@@ -216,10 +216,10 @@ def archive_roots():
 
 def source_path(container_path):
     path = Path(container_path)
-    root = Path("/data")
-    if not path.is_relative_to(root) or path == root:
-        raise MoveError(f"Оригинал вне /data: {path}")
-    return checked_path(ARCHIVE_ROOT / "immich" / path.relative_to(root))
+    for root, subdir in ((Path("/data"), "immich"), (Path("/external"), "custom")):
+        if path != root and path.is_relative_to(root):
+            return checked_path(ARCHIVE_ROOT / subdir / path.relative_to(root))
+    raise MoveError(f"Оригинал вне /data и /external: {path}")
 
 
 def external_path(path):
@@ -361,6 +361,12 @@ def make_plan(api, album_name, target_name, target_dir, user):
                 "source": str(original), "destination": str(copy), "size": file_size(original),
             })
         assets[asset_id] = {"files": entries, "copy_path": external_path(dest)}
+        if path.is_relative_to(custom):
+            if asset.get("ownerId") != user:
+                raise MoveError(f"Требуется ключ владельца внешнего оригинала: {path}")
+            if not os.access(path.parent, os.W_OK | os.X_OK):
+                raise MoveError(f"Исходный каталог недоступен для записи: {path.parent}")
+            assets[asset_id]["source_library"] = asset.get("libraryId") or library_for(api, path, user)
 
     return {
         "server": api.url, "user": user, "operation": uuid.uuid4().hex,
@@ -664,6 +670,7 @@ class Move:
             if self.journal.done(step):
                 continue
             group = batch + [video for video, parent in self.parents.items() if parent in batch]
+            external = {asset_id for asset_id in group if self.assets[asset_id].get("source_library")}
             self.verify_copy_files(group, mapping)
             resumed = self.journal.started(step)
             for asset_id in group:
@@ -672,17 +679,31 @@ class Move:
                     if not resumed or file_info(path) is not None:
                         verify_file(path, planned_size(file))
 
-            remaining = batch
+            remaining = [
+                asset_id for asset_id in group if asset_id not in external
+                and (asset_id not in self.parents or self.parents[asset_id] in external)
+            ]
             if resumed:
-                remaining = [asset_id for asset_id in batch if self.api.optional("assets", asset_id) is not None]
+                remaining = [asset_id for asset_id in remaining if self.api.optional("assets", asset_id) is not None]
                 remaining.extend(
                     video for video in group if video in self.parents
+                    and video not in external and self.parents[video] not in external
                     and self.parents[video] not in remaining
                     and self.api.optional("assets", video) is not None
                 )
-            if remaining:
+            if remaining or external:
                 check_folder_album_creator_stopped()
             self.journal.start(step, group)
+            source_directories = set()
+            for asset_id in group:
+                if asset_id in external:
+                    for file in self.assets[asset_id]["files"]:
+                        path = checked_path(Path(file["source"]))
+                        path.unlink(missing_ok=True)
+                        source_directories.add(path.parent)
+            for directory in sorted(source_directories):
+                if directory.is_dir():
+                    sync_directory(directory)
             if remaining:
                 self.api.request("assets", "DELETE", {"ids": remaining, "force": True})
 
@@ -693,7 +714,23 @@ class Move:
                 )
 
             self.api.wait(f"исчезновение файлов оригиналов партии {index + 1}", originals_gone)
+            external_members = [asset_id for asset_id in batch if asset_id in external]
+            if external_members:
+                album_id = self.source["id"]
+                result = self.api.request(f"albums/{album_id}/assets", "DELETE", {"ids": external_members})
+                failed = {item["id"] for item in result if not item["success"]}
+                if failed and failed.intersection(album_assets(self.api, album_id)):
+                    raise MoveError("Не удалось убрать внешние оригиналы из исходного альбома")
             self.journal.finish(step, group)
+
+    def rescan_source_libraries(self):
+        libraries = {asset["source_library"] for asset in self.assets.values() if "source_library" in asset}
+        for library_id in sorted(libraries):
+            step = f"rescan-source:{library_id}"
+            if not self.journal.done(step):
+                self.journal.start(step, library_id)
+                self.api.request(f"libraries/{library_id}/scan", "POST")
+                self.journal.finish(step, library_id)
 
     def remove_empty_album(self):
         if self.journal.done("remove-album"):
@@ -735,6 +772,7 @@ class Move:
             self.add_to_album(mapping)
             self.update_cover(mapping)
         self.delete_originals(mapping)
+        self.rescan_source_libraries()
         if self.merge:
             self.remove_empty_album()
         journal.finish("complete", {"album": self.target["id"], "copied_assets": len(mapping)})
@@ -747,7 +785,7 @@ def show_plan(plan, *, details=False):
     LOG.info("Исходный альбом %r (%s)", source["name"], source["id"])
     LOG.info("Целевой альбом %r (%s)", target["name"], target["id"])
     LOG.info("Каталог назначения %s", plan["directory"])
-    LOG.info("Исходных файлов к удалению через Immich: %d", count)
+    LOG.info("Исходных файлов к удалению после копирования: %d", count)
     if details:
         for entry in plan["assets"].values():
             for file in entry["files"]:
@@ -773,20 +811,24 @@ def confirm(timeout):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("album", nargs="?", help="Точное имя исходного альбома")
     parser.add_argument("--target-album", help="Точное имя существующего целевого альбома")
     parser.add_argument("--target-dir", help="Каталог внутри /mnt/nas/archive/custom")
     journal_flags = parser.add_mutually_exclusive_group()
     journal_flags.add_argument("--journal", type=Path, help="Путь нового журнала SQLite (по умолчанию в /var/tmp)")
     journal_flags.add_argument("--resume", type=Path, help="Путь журнала прерванной операции")
-    parser.add_argument("--dry-run", action="store_true", help="Показать план переноса")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Показать план переноса (по умолчанию)")
+    mode.add_argument("--apply", action="store_true", help="Выполнить перенос")
     parser.add_argument("--url", help="URL Immich (иначе IMMICH_URL или http://127.0.0.1:2283)")
     parser.add_argument("--timeout", type=int, default=900, help="Лимит ожидания этапа в секундах")
     args = parser.parse_args()
     if args.resume:
-        if args.album is not None or args.target_album is not None or args.target_dir is not None or args.dry_run:
+        if args.album is not None or args.target_album is not None or args.target_dir is not None:
             parser.error("--resume использует сохранённый план")
+        if not args.apply:
+            parser.error("--resume требует --apply")
     else:
         if args.album is None or not args.target_dir:
             parser.error("укажите исходный альбом и --target-dir")
@@ -800,7 +842,7 @@ def main():
     path = None
     try:
         url = args.url or os.environ.get("IMMICH_URL")
-        if args.dry_run:
+        if not args.apply:
             api = Immich(normalize_url(url or DEFAULT_URL), key, args.timeout)
             user = api.request("users/me")["id"]
             plan = make_plan(api, args.album, args.target_album, args.target_dir, user)
@@ -848,7 +890,7 @@ def main():
     except KeyboardInterrupt:
         LOG.warning("Перенос прерван")
     if path is not None and path.is_file():
-        LOG.info("Продолжение: python3 immich/move_album.py --resume %s", shlex.quote(str(path)))
+        LOG.info("Продолжение: python3 immich/move_album.py --apply --resume %s", shlex.quote(str(path)))
     return 1
 
 
