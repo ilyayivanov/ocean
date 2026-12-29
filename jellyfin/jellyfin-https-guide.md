@@ -79,7 +79,7 @@ sudo -u caddy caddy validate --config /etc/caddy/Caddyfile &&
 
 В панели администратора Jellyfin откройте **Сеть → Известные прокси (Known Proxies)**. Добавьте `192.168.89.203`, сохраните настройку и перезапустите Jellyfin. Это позволит Jellyfin использовать исходный IP клиента и схему HTTPS из заголовков Caddy. Если Jellyfin должен считать клиентов WireGuard локальными, добавьте их адресный диапазон в **Локальные сети (Local Networks)**. [Доверенные прокси Jellyfin](https://jellyfin.org/docs/general/post-install/networking/reverse-proxy/#forwarded-for-headers) · [Настройки сети Jellyfin](https://jellyfin.org/docs/general/post-install/networking/)
 
-Встроенный HTTPS Jellyfin для этой схемы не требуется. Если ограничиваете прямой доступ к `8096/tcp`, оставьте доступ для Ubuntu с Caddy и для локальных DLNA-устройств, если они используются. DLNA обнаруживает сервер отдельно и получает медиаданные по HTTP напрямую от Jellyfin. [DLNA в Jellyfin](https://jellyfin.org/docs/general/post-install/networking/dlna/) · [HTTP-порт DLNA](https://github.com/jellyfin/jellyfin-plugin-dlna/issues/160)
+Встроенный HTTPS Jellyfin для этой схемы не требуется. Caddy подключается к HTTP-порту `8096/tcp` контейнера.
 
 ## 5. Проверьте подключение
 
@@ -91,6 +91,42 @@ curl --fail --cacert homeCA.crt \
 ```
 
 Откройте `https://jellyfin.ocean.home.arpa`, войдите и запустите видео. Повторите проверку через WireGuard. В приложениях Jellyfin указывайте тот же адрес. Браузер или приложение должны доверять `homeCA`. Если HTTPS работает в браузере, но приложение телевизора отклоняет сертификат, проверьте, поддерживает ли устройство установку локального корневого сертификата. [HTTPS и клиенты Jellyfin](https://jellyfin.org/docs/general/post-install/networking/)
+
+## 6. Закройте прямой HTTP-доступ через Proxmox Firewall
+
+После проверки HTTPS разрешите подключения к `192.168.89.204:8096` только с Ubuntu, где работает Caddy (`192.168.89.203`). Правила применяются на сетевом интерфейсе контейнера, поэтому они действуют и для клиентов в той же локальной сети.
+
+### Подготовьте правила до включения firewall
+
+1. При первом включении подготовьте доступ к локальной консоли Proxmox. В **ocean → Firewall → Options** установите **Firewall: No** перед включением на уровне Datacenter. В этой схеме фильтрация нужна контейнеру, и отдельный переключатель узла позволяет сохранить доступ к веб-интерфейсу Proxmox, SSH и серверу ИБП на `3493/tcp`. Проверьте, есть ли другие ВМ или контейнеры, у которых уже включён firewall: настройка Datacenter активирует и их правила. [Первое включение Proxmox Firewall](https://github.com/proxmox/pve-docs/blob/master/pve-firewall.adoc#enabling-the-firewall) · [Настройка firewall только для гостей](https://proxmox.community/32-firewall-1/)
+2. В **CT 102 (jellyfin) → Firewall → Options** установите **Input Policy: ACCEPT** и **Output Policy: ACCEPT**, если firewall контейнера настраивается с нуля для ограничения только `8096/tcp`.
+3. В **CT 102 → Firewall → Add** добавьте два правила с флажком **Enable**. Расположите их в порядке из таблицы, выше общих правил, которые уже могут разрешать `8096/tcp`.
+
+| Direction | Action | Interface | Source | Protocol | Dest. port |
+|---|---|---|---|---|---|
+| `IN` | `ACCEPT` | `net0` | `192.168.89.203/32` | `tcp` | `8096` |
+| `IN` | `DROP` | `net0` | оставить пустым | `tcp` | `8096` |
+
+Если вы пользуетесь DLNA, добавьте отдельное правило `IN ACCEPT` на `8096/tcp` для IP каждого DLNA-устройства выше строки `DROP`. Такие устройства получают медиаданные по HTTP напрямую от Jellyfin. [DLNA в Jellyfin](https://jellyfin.org/docs/general/post-install/networking/dlna/) · [HTTP-порт DLNA](https://github.com/jellyfin/jellyfin-plugin-dlna/issues/160)
+
+### Включите firewall и проверьте результат
+
+1. В **CT 102 → Network** откройте свойства `net0` и включите **Firewall**.
+2. В **CT 102 → Firewall → Options** установите **Firewall: Yes**.
+3. В **Datacenter → Firewall → Options** установите **Firewall: Yes**. Для правил контейнера нужны все три переключателя. [Включение firewall для ВМ и контейнеров](https://github.com/proxmox/pve-docs/blob/master/pve-firewall.adoc#enabling-the-firewall-for-vms-and-containers)
+
+С Windows в домашней сети и через WireGuard запустите новые подключения из PowerShell.
+
+```powershell
+curl.exe --connect-timeout 5 http://192.168.89.204:8096/health
+curl.exe --fail --ssl-revoke-best-effort https://jellyfin.ocean.home.arpa/health
+```
+
+Для компьютера без исключения в firewall первый запрос должен завершиться по тайм-ауту, а второй — вернуть `Healthy`. Если HTTPS перестал работать, отключите правило `DROP` в **CT 102 → Firewall**, проверьте, что Caddy обращается к Jellyfin с адреса `192.168.89.203`, и исправьте разрешающее правило. Если при первом включении потерялся доступ к самому Proxmox, верните глобальный переключатель в исходное состояние из локальной консоли Proxmox.
+
+```bash
+pvesh set /cluster/firewall/options --enable 0
+```
 
 ## Продление сертификата
 
