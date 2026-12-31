@@ -890,7 +890,8 @@ def main():
     except KeyboardInterrupt:
         LOG.warning("Перенос прерван")
     if path is not None and path.is_file():
-        LOG.info("Продолжение: python3 immich/move_album.py --apply --resume %s", shlex.quote(str(path)))
+        LOG.info("Продолжение: python3 %s --apply --resume %s",
+                 shlex.quote(str(Path(__file__).resolve())), shlex.quote(str(path)))
     return 1
 
 

@@ -1,0 +1,150 @@
+services:
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    ports:
+      - "192.168.89.205:80:80"
+      - 6881:6881
+      - 6881:6881/udp
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - UMASK=022
+      - TZ=Europe/Moscow
+      - WEBUI_PORT=80
+      - TORRENTING_PORT=6881
+    volumes:
+      - ./qbittorrent:/config
+      - ./torrent/temp:/temp # Буфер активных закачек на SSD
+      - type: bind
+        source: /mnt/nas/media
+        target: /media # Единый датасет media (UID 1000)
+        bind:
+          propagation: rshared
+    restart: unless-stopped
+
+  picard:
+    image: jlesage/musicbrainz-picard:latest
+    container_name: picard
+    ports:
+      - "192.168.89.206:80:5800"
+    environment:
+      - USER_ID=1000
+      - GROUP_ID=1000
+      - UMASK=027
+      - TZ=Europe/Moscow
+      - DARK_MODE=1
+      - KEEP_APP_RUNNING=1
+    volumes:
+      - ./picard:/config:rw
+      - type: bind
+        source: /mnt/nas/media
+        target: /storage
+        bind:
+          propagation: rshared
+    restart: unless-stopped
+
+  lyrion:
+    image: lmscommunity/lyrionmusicserver:stable
+    container_name: lyrion
+    network_mode: host
+    environment:
+      - PUID=1001
+      - PGID=1001
+      - TZ=Europe/Moscow
+      - HTTP_PORT=9000
+      - EXTRA_ARGS=--httpaddr 192.168.89.207 --advertiseaddr 192.168.89.207
+    volumes:
+      - ./lyrion/config:/config:rw
+      - ./lyrion/playlists:/playlist:rw
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+      - type: bind
+        source: /mnt/nas/media/music
+        target: /music
+        read_only: true
+        bind:
+          propagation: rshared
+      - type: bind
+        source: /mnt/nas/media/wdrst
+        target: /wdrst
+        read_only: true
+        bind:
+          propagation: rshared
+    restart: unless-stopped
+
+  immich-server:
+    container_name: immich_server
+    image: ghcr.io/immich-app/immich-server:release
+    user: "1100:1100" # Запуск от имени archive_admin (UID=1100) для записи в /mnt/nas/archive
+    ports:
+      - "127.0.0.1:2283:2283"
+    environment:
+      - TZ=Europe/Moscow
+      - DB_HOSTNAME=immich_postgres
+      - DB_USERNAME=postgres
+      - DB_PASSWORD=${IMMICH_DB_PASSWORD:-}
+      - DB_DATABASE_NAME=immich
+      - REDIS_HOSTNAME=immich_redis
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - type: bind
+        source: /mnt/nas/archive/immich
+        target: /data # Служебные файлы, миниатюры и загрузки с телефонов
+        bind:
+          propagation: rshared
+      - type: bind
+        source: /mnt/nas/archive/custom
+        target: /external # Ваш личный архив со своей структурой папок
+        read_only: true # Защита от случайного удаления или изменения файлов из Immich
+        bind:
+          propagation: rshared
+    depends_on:
+      - immich-redis
+      - immich-postgres
+    restart: unless-stopped
+
+  immich-redis:
+    container_name: immich_redis
+    image: docker.io/valkey/valkey:9
+    healthcheck:
+      test: redis-cli ping || exit 1
+    restart: unless-stopped
+
+  immich-postgres:
+    container_name: immich_postgres
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
+    environment:
+      - POSTGRES_PASSWORD=${IMMICH_DB_PASSWORD:-}
+      - POSTGRES_USER=postgres
+      - POSTGRES_DB=immich
+      - POSTGRES_INITDB_ARGS=--data-checksums
+      - DB_STORAGE_TYPE=SSD
+    volumes:
+      - ./immich/postgres:/var/lib/postgresql/data # База данных на быстром NVMe SSD
+    shm_size: 128mb
+    restart: unless-stopped
+
+  immich-folder-album-creator:
+    profiles: [albums]
+    container_name: immich_folder_album_creator
+    image: salvoxia/immich-folder-album-creator:latest
+    environment:
+      - TZ=Europe/Moscow
+      - API_URL=http://immich_server:2283/api
+      - API_KEY_FILE=/immich_api_key.secret
+      - ROOT_PATH=/external
+      - CRON_EXPRESSION=0 * * * *
+      - ALBUM_LEVELS=2
+      - "ALBUM_SEPARATOR= - "
+      - RUN_IMMEDIATELY=true
+    volumes:
+      - type: bind
+        source: ./immich/api_key.secret
+        target: /immich_api_key.secret
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      - immich-server
+    restart: unless-stopped

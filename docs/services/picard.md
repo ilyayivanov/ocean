@@ -6,7 +6,7 @@
 
 ## 1. Развертывание контейнеров в Docker
 
-Выделите IP-адреса и запустите контейнеры по [общей инструкции Docker Compose](../instructions/docker-compose-services.md). После настройки DNS откройте Picard по адресу `http://picard.ocean.home.arpa/`, а Lyrion — по адресу `http://lyrion.ocean.home.arpa:9000/`. Для доступа к Lyrion по адресу `http://lyrion.ocean.home.arpa/` выполните [настройку порта 80](../instructions/docker-compose-services.md#6-откройте-веб-интерфейс-lyrion-на-порту-80).
+Выделите IP-адреса и запустите контейнеры по [инструкции Docker Compose](compose.md). После настройки DNS откройте `http://picard.ocean.home.arpa/`. Серверные настройки описаны в [инструкции Lyrion](lyrion.md).
 
 ---
 
@@ -69,7 +69,7 @@ $if(%conductorsort%,$set(conductorsort,%conductorsort%))
 
 ---
 
-## 3. Базовая настройка Lyrion Music Server (`http://lyrion.ocean.home.arpa:9000`)
+## 3. Базовая настройка Lyrion Music Server (`http://lyrion.ocean.home.arpa`)
 
 1. **Основные настройки (Settings -> Basic Settings):**
    * Папка медиатеки (*Media Folders*): `/music`
@@ -78,4 +78,20 @@ $if(%conductorsort%,$set(conductorsort,%conductorsort%))
    * Включите группировку произведений по тегу `WORK` (*Group Classical Works*).
    * Отметьте отображение ролей **Композиторы (Composers)** и **Дирижеры (Conductors)** в главном меню.
 3. **Современный интерфейс (Settings -> Manage Plugins):**
-   * Установите плагин **Material Skin** и перезапустите сервер по запросу. После активации современный адаптивный интерфейс (включая мобильную версию) станет доступен по адресу `http://lyrion.ocean.home.arpa:9000/material`.
+   * Установите плагин **Material Skin** и перезапустите сервер по запросу. После активации современный адаптивный интерфейс (включая мобильную версию) станет доступен по адресу `http://lyrion.ocean.home.arpa/material`.
+
+## Теги классической музыки
+
+| Тег | Что писать (правильно) | Почему так нужно для Lyrion |
+|---|---|---|
+| **Composer** | `Ludwig van Beethoven` | Выводит автора в заголовке произведения (например: *Ludwig van Beethoven • Symphony no. 1...*). |
+| **Conductor** | `Otmar Suitner` | Создает отдельную роль «Дирижер» в поиске и в карточке трека. |
+| **Band / Ensemble** *(или Orchestra)* | `Staatskapelle Berlin` | Создает отдельную роль «Оркестр / Ансамбль». В MusicBrainz Picard это поле `ensemble` или `performer:orchestra`. |
+| **Artist** *(Track Artist)* | **Только солисты** *(если есть)*, либо **оставить оркестр** `Staatskapelle Berlin` *(если убрать его из Band)* | **Главная причина дубля:** когда оркестр и дирижер записаны одновременно *и* в `Artist`, *и* в `Conductor`/`Ensemble`, Lyrion склеивает их дважды. |
+| **Album Artist** | `Otmar Suitner; Staatskapelle Berlin` *(или только дирижер / оркестр)* | Используется только для группировки всего бокс-сета в списке альбомов. |
+
+## Проверка после тегирования
+
+В Picard включите **Use track relationships** и **Use release relationships**. Если используете плагин **Simple Classical**, проверьте его пресет `Portable (default)`. Перед сохранением проверьте поля `composer`, `work`, `movement`, `movementnumber` и `genre`. После сохранения пересканируйте библиотеку Lyrion.
+
+[Пример проекта Picard для полного собрания симфоний Шостаковича](../../picard/Shostakovich%20-%20Complete%20Symphonies.mbps.gz).

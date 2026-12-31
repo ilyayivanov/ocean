@@ -13,7 +13,7 @@
 
 ## Шаг 1. Подготовка директорий и прав доступа в Ubuntu Server
 
-Выполните команды в терминале Ubuntu Server (`192.168.89.203`):
+Выполните команды на Ubuntu Server (`192.168.89.203`) после [монтирования архива по NFS](../infrastructure/truenas.md#вариант-б-общая-папка-nfs-если-нужен-доступ-из-ubuntu-server-vm-101).
 
 1. **Создайте локальный каталог для базы данных PostgreSQL на SSD и назначьте владельца `archive_admin` (`UID=1100`, `GID=1100`):**
    ```bash
@@ -32,7 +32,7 @@
 
 ## Шаги 2 и 3. Настройка Compose и запуск Immich
 
-Образцы конфигурации, пароль PostgreSQL и команды запуска собраны в [общей инструкции Docker Compose](../instructions/docker-compose-services.md). Подготовьте данные по шагу 1 и запустите `immich-server` с его зависимостями. Затем настройте [HTTPS](immich-https-guide.md) перед первым входом.
+Образцы конфигурации, пароль PostgreSQL и команды запуска собраны в [общей инструкции Docker Compose](compose.md). Подготовьте данные по шагу 1 и запустите `immich-server` с его зависимостями. Затем настройте [HTTPS](immich-https.md) перед первым входом.
 
 ---
 
@@ -57,7 +57,7 @@
 4. **Создайте API-ключ для автоматического создания альбомов:**
    * Нажмите на иконку профиля в правом верхнем углу -> **Настройки учетной записи** (*Account Settings*) -> **Ключи API** (*API Keys*).
    * Нажмите **Новый ключ API** (*New API Key*), задайте понятное имя (например, `folder-album-creator`).
-   * Выберите права доступа (или оставьте полный доступ — **All**, так как скрипт работает локально внутри Docker-сети и требует прав на чтение ассетов и управление альбомами: `album.read`, `album.create`, `album.update`, `asset.read`).
+   * Выберите права доступа для чтения ассетов и управления альбомами (`album.read`, `album.create`, `album.update`, `asset.read`).
    * Скопируйте и сохраните сгенерированный ключ (после закрытия окна посмотреть его повторно будет невозможно).
 
 ---
@@ -67,14 +67,14 @@
 Сервис `immich-folder-album-creator` периодически опрашивает API Immich, анализирует пути файлов во внешней библиотеке `/external` и автоматически создает одноименные альбомы.
 
 1. **Сохраните API-ключ в защищенный файл секрета на хосте:**
-   Выполните в терминале Ubuntu Server (подставьте ваш ключ вместо `ВАШ_API_КЛЮЧ`):
+   Выполните в терминале Ubuntu Server. Когда появится запрос, вставьте ключ и нажмите Enter. Ввод скрыт.
    ```bash
    mkdir -p ~/docker/immich
-   echo -n "ВАШ_API_КЛЮЧ" > ~/docker/immich/api_key.secret
+   (umask 077; read -rsp 'API-ключ для альбомов: ' api_key && printf '%s' "$api_key" > ~/docker/immich/api_key.secret)
    chmod 600 ~/docker/immich/api_key.secret
    ```
 
-2. Секция `immich-folder-album-creator` находится в [общей инструкции Docker Compose](../instructions/docker-compose-services.md#3-подготовьте-данные-и-compose).
+2. Секция `immich-folder-album-creator` находится в [файле Compose](../../configs/compose.yaml).
 
    **Пояснение параметров `immich-folder-album-creator` и логики рекурсии:**
    * **`API_URL=http://immich_server:2283/api`:** Обращение напрямую к контейнеру `immich_server` по внутренней сети Docker.

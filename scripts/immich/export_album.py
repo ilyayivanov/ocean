@@ -12,8 +12,8 @@ import urllib.request
 from pathlib import Path
 
 # Example:
-# IMMICH_API_KEY=... python3 immich/export_album.py "Название альбома" /mnt/nas/archive/export --log-file /tmp/immich-export.log --dry-run
-# sudo -u archive_admin IMMICH_API_KEY="$IMMICH_API_KEY" export_album.py "2026-10-24_Moscow_Kanikuly" /mnt/nas/archive/custom/Themes /mnt/nas/archive/custom/PhoneExport --log-dir /tmp
+# IMMICH_API_KEY=... python3 scripts/immich/export_album.py "Название альбома" /mnt/nas/archive/export --log-file /tmp/immich-export.log --dry-run
+# sudo -u archive_admin IMMICH_API_KEY="$IMMICH_API_KEY" python3 scripts/immich/export_album.py "2026-10-24_Moscow_Kanikuly" /mnt/nas/archive/custom/Themes /mnt/nas/archive/custom/PhoneExport --log-dir /tmp
 
 # Настройки по умолчанию под вашу инфраструктуру
 DEFAULT_IMMICH_URL = "http://127.0.0.1:2283"
