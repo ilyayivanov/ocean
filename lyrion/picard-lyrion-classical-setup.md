@@ -6,7 +6,7 @@
 
 ## 1. Развертывание контейнеров в Docker
 
-Выделите IP-адреса и запустите контейнеры по [общей инструкции Docker Compose](../instructions/docker-compose-services.md). После настройки DNS откройте Picard по адресу `http://picard.ocean.home.arpa/`, а Lyrion — по адресу `http://lyrion.ocean.home.arpa:9000/`.
+Выделите IP-адреса и запустите контейнеры по [общей инструкции Docker Compose](../instructions/docker-compose-services.md). После настройки DNS откройте Picard по адресу `http://picard.ocean.home.arpa/`, а Lyrion — по адресу `http://lyrion.ocean.home.arpa:9000/`. Для доступа к Lyrion по адресу `http://lyrion.ocean.home.arpa/` выполните [настройку порта 80](../instructions/docker-compose-services.md#6-откройте-веб-интерфейс-lyrion-на-порту-80).
 
 ---
 

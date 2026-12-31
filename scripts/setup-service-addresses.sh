@@ -26,7 +26,9 @@ umask 077
 owner=$1
 project=$2
 compose_file="$project/docker-compose.yml"
-netplan_file=/etc/netplan/99-ocean-service-addresses.yaml
+netplan_name=99-ocean-service-addresses.yaml
+netplan_file="/etc/netplan/$netplan_name"
+service_ips=(192.168.89.205 192.168.89.206 192.168.89.207 192.168.89.208)
 caddy_file=$(realpath /etc/caddy/Caddyfile)
 
 fail() {
@@ -51,6 +53,7 @@ backup=$(mktemp -d /var/backups/ocean-services/migration.XXXXXXXX)
 compose_stage=
 caddy_stage=
 network_changed=0
+added_addresses=()
 caddy_changed=0
 compose_changed=0
 
@@ -59,9 +62,9 @@ compose() {
 }
 
 cleanup() {
-    local status=$? rollback_failed=0
+    local status=$? rollback_failed=0 address
     trap - EXIT
-    if (( status != 0 && (network_changed || caddy_changed || compose_changed) )); then
+    if (( status != 0 && (network_changed || ${#added_addresses[@]} || caddy_changed || compose_changed) )); then
         printf 'Возвращаю прежнюю конфигурацию Ubuntu.\n' >&2
         if (( compose_changed )); then
             cp -aT -- "$backup/docker-compose.yml" "$compose_file" || rollback_failed=1
@@ -77,14 +80,17 @@ cleanup() {
             else
                 rm -f -- "$netplan_file" || rollback_failed=1
             fi
-            netplan apply || rollback_failed=1
         fi
+        for address in "${added_addresses[@]}"; do
+            ip -4 address del "$address/24" dev "$interface" || rollback_failed=1
+        done
         if (( rollback_failed )); then
             printf 'Восстановление не завершилось. Резервные копии: %s\n' "$backup" >&2
         fi
     fi
     [[ -z $compose_stage ]] || rm -f -- "$compose_stage"
     [[ -z $caddy_stage ]] || rm -f -- "$caddy_stage"
+    rm -rf -- "$backup/netplan-check"
     rm -f -- "$backup"/{effective-netplan.yaml,interfaces.json,formatted.caddy,compose.next,netplan.next,caddy.next,caddy.json}
     exit "$status"
 }
@@ -198,6 +204,7 @@ lan = [entry for entry in interfaces
 if len(lan) != 1:
     fail("Не найден единственный интерфейс Ubuntu с адресом 192.168.89.203.")
 interface = lan[0]["ifname"]
+(root / "interface-name").write_text(interface + "\n")
 network = yaml.safe_load((root / "effective-netplan.yaml").read_text())["network"]
 ethernets = network.get("ethernets", {})
 ids = [name for name, cfg in ethernets.items()
@@ -251,6 +258,7 @@ if immich_count != 1:
 PYTHON
 
 read -r lyrion_name < "$backup/lyrion-name"
+read -r interface < "$backup/interface-name"
 services=(qbittorrent picard "$lyrion_name" immich-server)
 caddy fmt --overwrite "$backup/caddy.next"
 
@@ -286,26 +294,59 @@ PYTHON
 
 printf 'Резервные копии конфигурации Ubuntu: %s\n' "$backup"
 if [[ -f $backup/netplan.next ]] && ! cmp -s -- "$backup/netplan.next" "$netplan_file"; then
-    if command -v arping >/dev/null && arping -V 2>&1 | grep -qi iputils; then
-        read -r interface < <(ip -o -4 address show to 192.168.89.203/32 | awk '{print $2}')
-        for suffix in 205 206 207 208; do
-            test_ip=192.168.89.$suffix
-            if [[ -z $(ip -o -4 address show to "$test_ip/32") ]]; then
-                arping -D -q -I "$interface" -c 2 -w 3 "$test_ip" ||
-                    fail "Адрес $test_ip занят или не прошёл проверку ARP."
-            fi
+    netplan_check="$backup/netplan-check"
+    for source_dir in /lib/netplan /etc/netplan /run/netplan; do
+        install -d -- "$netplan_check$source_dir"
+        for yaml_file in "$source_dir"/*.yaml; do
+            [[ -f $yaml_file ]] || continue
+            install -m 0600 -- "$yaml_file" "$netplan_check$source_dir/${yaml_file##*/}"
         done
-    fi
-    network_changed=1
-    install -m 0600 -- "$backup/netplan.next" "$netplan_file"
-    netplan generate
-    netplan apply
+    done
+    install -m 0600 -- "$backup/netplan.next" "$netplan_check/etc/netplan/$netplan_name"
+
+    # Ubuntu netplan.io 1.2-1ubuntu5.1 inherits umask for files read by networkd.
+    # Generate only under the isolated root so the running network is untouched.
+    (
+        umask 022
+        if [[ -x /usr/libexec/netplan/configure ]]; then
+            /usr/libexec/netplan/configure --root-dir "$netplan_check"
+        else
+            netplan generate --root-dir "$netplan_check"
+        fi
+    )
+    mapfile -t lan_configs < <(grep -lFx 'Address=192.168.89.203/24' "$netplan_check/run/systemd/network/"*.network)
+    (( ${#lan_configs[@]} == 1 )) ||
+        fail 'В проверочной конфигурации networkd не найден отдельный интерфейс с 192.168.89.203/24.'
+    for address in "${service_ips[@]}"; do
+        grep -Fxq "Address=$address/24" "${lan_configs[0]}" ||
+            fail "Проверочная конфигурация Netplan не содержит $address/24 на интерфейсе Ubuntu."
+    done
+    mode=$(stat -c '%a' "${lan_configs[0]}")
+    (( (8#$mode & 0040) != 0 )) ||
+        fail 'Проверочная конфигурация Netplan недоступна на чтение группе systemd-network.'
 fi
 
-for suffix in 205 206 207 208; do
-    ip -o -4 address show | grep -F " 192.168.89.$suffix/24 " >/dev/null ||
-        fail "Адрес 192.168.89.$suffix/24 не появился на Ubuntu."
+default_route=$(ip -4 route show default)
+for address in "${service_ips[@]}"; do
+    current=$(ip -o -4 address show to "$address/32")
+    if [[ -n $current ]]; then
+        ip -o -4 address show dev "$interface" to "$address/32" | grep -F " $address/24 " >/dev/null ||
+            fail "Адрес $address уже назначен с другой маской или на другом интерфейсе."
+    elif command -v arping >/dev/null && arping -V 2>&1 | grep -qi iputils; then
+        arping -D -q -I "$interface" -c 2 -w 3 "$address" ||
+            fail "Адрес $address занят или не прошёл проверку ARP."
+    fi
 done
+
+for address in "${service_ips[@]}"; do
+    if [[ -z $(ip -o -4 address show dev "$interface" to "$address/32") ]]; then
+        ip -4 address add "$address/24" dev "$interface" noprefixroute
+        added_addresses+=("$address")
+    fi
+done
+ip -o -4 address show dev "$interface" | grep -F ' 192.168.89.203/24 ' >/dev/null ||
+    fail 'Основной адрес 192.168.89.203/24 пропал с интерфейса Ubuntu.'
+[[ $(ip -4 route show default) == "$default_route" ]] || fail 'Маршрут по умолчанию изменился.'
 
 if ! cmp -s -- "$caddy_stage" "$caddy_file"; then
     caddy_changed=1
@@ -337,6 +378,10 @@ check_http http qbittorrent.ocean.home.arpa 80 192.168.89.205 /
 check_http http picard.ocean.home.arpa 80 192.168.89.206 /
 check_http http lyrion.ocean.home.arpa 9000 192.168.89.207 /
 check_http https immich.ocean.home.arpa 443 192.168.89.208 /api/server/ping
+if [[ -f $backup/netplan.next ]] && ! cmp -s -- "$backup/netplan.next" "$netplan_file"; then
+    network_changed=1
+    install -m 0600 -- "$backup/netplan.next" "$netplan_file"
+fi
 printf 'Все четыре сервиса ответили на новых адресах Ubuntu.\n'
 UBUNTU
 

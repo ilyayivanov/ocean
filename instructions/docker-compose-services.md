@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | qBittorrent | `192.168.89.205` | `http://qbittorrent.ocean.home.arpa/` |
 | Picard | `192.168.89.206` | `http://picard.ocean.home.arpa/` |
-| Lyrion | `192.168.89.207` | `http://lyrion.ocean.home.arpa:9000/` |
+| Lyrion | `192.168.89.207` | `http://lyrion.ocean.home.arpa:9000/` или `http://lyrion.ocean.home.arpa/` [после настройки порта 80](#6-откройте-веб-интерфейс-lyrion-на-порту-80) |
 | Immich | `192.168.89.208` | `https://immich.ocean.home.arpa/` |
 
 Jellyfin работает в LXC 102 со своим IP `192.168.89.204`. После [переноса Jellyfin на порт 80](proxmox-truenas-ubuntu-nas-guide.md#шаг-5-перенос-jellyfin-на-порт-80) направьте `jellyfin.ocean.home.arpa` на этот IP и открывайте `http://jellyfin.ocean.home.arpa/`.
@@ -19,7 +19,9 @@ Jellyfin работает в LXC 102 со своим IP `192.168.89.204`. Пос
 ./scripts/setup-service-addresses.sh
 ```
 
-При необходимости `sudo` запросит пароль для применения локальных настроек Ubuntu. После проверки сервисов Ubuntu скрипт подключится по SSH к Jellyfin как `root@192.168.89.204`. Скрипт проверяет DNS, а записи MikroTik остаются под вашим управлением. Резервные копии файлов Ubuntu сохраняются в `/var/backups/ocean-services/`. Compose при этом перезаписывается в нормализованном YAML с сохранением значений. Комментарии остаются в резервной копии.
+При необходимости `sudo` запросит пароль. Скрипт проверяет Netplan в отдельном каталоге, добавляет дополнительные IP через `ip address add` и записывает их в Netplan для последующих загрузок только после проверки сервисов. Основной IP и маршрут по умолчанию остаются доступны во время переноса. При ошибке скрипт удаляет только добавленные им адреса и восстанавливает изменённые файлы.
+
+После проверки сервисов Ubuntu скрипт подключится к Proxmox как `admin@192.168.89.201` и запустит настройку Jellyfin через `pct exec 102`. По запросу `su` введите пароль `root` на Proxmox. Скрипт проверяет DNS, а записи MikroTik остаются под вашим управлением. Резервные копии файлов Ubuntu сохраняются в `/var/backups/ocean-services/`. Compose при этом перезаписывается в нормализованном YAML с сохранением значений. Комментарии остаются в резервной копии.
 
 ## 1. Настройте адреса на Ubuntu
 
@@ -36,7 +38,7 @@ addresses:
   - 192.168.89.208/24
 ```
 
-Сохраните настройки шлюза и DNS. Выполните `sudo netplan try`, проверьте наличие адресов командой `ip -br -4 addr` в другой сессии и подтвердите изменения. [Документация Netplan](https://netplan.readthedocs.io/en/stable/netplan-try/)
+Сохраните настройки шлюза и DNS. Из консоли Ubuntu VM в Proxmox выполните `sudo sh -c 'umask 022; netplan try'`. Проверьте адреса командой `ip -br -4 addr` и убедитесь, что SSH по-прежнему доступен по `192.168.89.203`, затем подтвердите изменения. [Документация Netplan](https://netplan.readthedocs.io/en/stable/netplan-try/)
 
 ## 2. Проверьте конфигурацию Caddy
 
@@ -257,3 +259,21 @@ docker compose up -d --no-deps immich-folder-album-creator
 Если запись qBittorrent, Picard или Lyrion уже есть, обновите её через `set` по примеру Immich. Если запись Immich ещё не создана, используйте `add`. Если нужен прямой доступ к Jellyfin, его запись должна указывать на `192.168.89.204`. [Статические записи RouterOS](https://help.mikrotik.com/docs/spaces/ROS/pages/37748767/DNS#DNS-DNSStatic)
 
 Откройте веб-адреса из таблицы с клиентского устройства. Если qBittorrent отклоняет запрос к домену из-за проверки заголовка `Host`, добавьте `qbittorrent.ocean.home.arpa` в поле **Web UI → Server domains**. Для Immich проверьте ответ `{"res":"pong"}` на `https://immich.ocean.home.arpa/api/server/ping`. [Настройки Web UI qBittorrent](https://github.com/qbittorrent/wiki/blob/master/Linux-WebUI-HTTPS-with-Let%27s-Encrypt-%26-Caddy2-reverse-proxy.md)
+
+## 6. Откройте веб-интерфейс Lyrion на порту 80
+
+После запуска Lyrion на `192.168.89.207:9000` выполните [скрипт настройки HTTP](../scripts/setup-lyrion-http.sh) из каталога проекта на Ubuntu. Скрипту нужен `nft` из пакета `nftables`. При необходимости `sudo` запросит пароль.
+
+```bash
+./scripts/setup-lyrion-http.sh
+```
+
+Скрипт настраивает только перенаправление `192.168.89.207:80` на `192.168.89.207:9000` и включает службу `ocean-lyrion-http.service` для загрузки правила после перезагрузки. Веб-интерфейс открывается на `http://lyrion.ocean.home.arpa/`. Плееры продолжают подключаться к порту `9000`. [Перенаправление портов в nftables](https://www.netfilter.org/projects/nftables/manpage.html)
+
+Проверка из домашней сети или через WireGuard.
+
+```bash
+curl -fsS -o /dev/null -w '%{http_code}\n' http://lyrion.ocean.home.arpa/
+```
+
+Чтобы отключить перенаправление, выполните `sudo systemctl disable --now ocean-lyrion-http.service`.

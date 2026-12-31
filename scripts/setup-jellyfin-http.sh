@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (($#)); then
-    printf 'Использование: %s\n' "${0##*/}" >&2
-    exit 2
+if (($# > 1)) || [[ ${1:-} == -h || ${1:-} == --help ]]; then
+    printf 'Использование: %s [пользователь@proxmox]\n' "${0##*/}"
+    if (($# > 1)); then
+        exit 2
+    fi
+    exit 0
 fi
 
 if [[ ! -t 0 ]]; then
@@ -11,8 +14,8 @@ if [[ ! -t 0 ]]; then
     exit 1
 fi
 
-printf 'Подключение к root@192.168.89.204. Если потребуется, SSH запросит пароль LXC.\n'
-ssh -T -o BatchMode=no -o ConnectTimeout=10 root@192.168.89.204 'bash -s' <<'REMOTE'
+proxmox_ssh=${1:-admin@192.168.89.201}
+read -r -d '' lxc_script <<'REMOTE' || true
 set -euo pipefail
 
 unit=jellyfin.service
@@ -36,6 +39,8 @@ jellyfin_on_port_80() {
 }
 
 [[ $EUID -eq 0 ]] || fail 'Для настройки нужны права root в LXC 102.'
+[[ -n $(ip -o -4 address show to 192.168.89.204/32) ]] ||
+    fail 'Адрес 192.168.89.204 не найден внутри LXC 102.'
 exec 9>/run/lock/ocean-jellyfin-http.lock
 flock -x 9
 [[ -f $config && ! -L $config ]] || fail "Не найден обычный файл $config."
@@ -114,6 +119,11 @@ done
 journalctl -u "$unit" -n 20 --no-pager >&2 || true
 fail 'Jellyfin не начал отвечать на порту 80.'
 REMOTE
+
+payload=$(printf '%s' "$lxc_script" | base64 | tr -d '\r\n')
+printf 'Подключение к %s. По запросу su введите пароль root на Proxmox.\n' "$proxmox_ssh"
+ssh -t -o BatchMode=no -o ConnectTimeout=10 -- "$proxmox_ssh" \
+    "su --login --shell /bin/bash --command 'exec /usr/sbin/pct exec 102 -- /bin/bash -c \"\$(printf %s $payload | base64 -d)\"' root"
 
 site=http://jellyfin.ocean.home.arpa
 if command -v curl >/dev/null; then
