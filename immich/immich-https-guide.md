@@ -1,16 +1,12 @@
 # HTTPS для Immich на порту 443
 
-Immich открывается по адресу `https://immich.ocean.home.arpa` в домашней сети и через WireGuard. Caddy на Ubuntu (`192.168.89.203`) принимает HTTPS и передаёт запросы контейнеру по `127.0.0.1:2283`.
+Immich открывается по адресу `https://immich.ocean.home.arpa` в домашней сети и через WireGuard. Caddy на выделенном адресе Ubuntu (`192.168.89.208`) принимает HTTPS и передаёт запросы контейнеру по `127.0.0.1:2283`.
 
 ## Подготовка
 
 - На Ubuntu должны работать Immich и служба Caddy. Порт сервиса `immich-server` в `~/docker/docker-compose.yml` должен быть опубликован как `"127.0.0.1:2283:2283"`. Если меняли его, примените настройки командой `cd ~/docker && docker compose up -d --no-deps immich-server`. [Установка Immich](immich-setup-guide.md) · [Установка Caddy](https://caddyserver.com/docs/install#debian-ubuntu-raspbian)
 - На Proxmox нужны файлы `/root/certs/homeCA.crt` и `/root/certs/homeCA.key`, доступ по SSH к `admin@192.168.89.201` и возможность переключиться на `root` через `su`. [Настройка homeCA](../instructions/proxmox-truenas-ubuntu-nas-guide.md#этап-5-настройка-единого-локального-центра-сертификации-root-ca-и-доверенного-https-для-proxmox-и-truenas)
-- Если A-записи для Immich ещё нет, добавьте её на дачном MikroTik. Клиенты в домашней сети и через WireGuard должны получать `192.168.89.203` и иметь доступ к `443/tcp`. [Настройка DNS через WireGuard](../instructions/mikrotik_wireguard_dns_guide.md)
-
-  ```routeros
-  /ip dns static add name=immich.ocean.home.arpa type=A address=192.168.89.203
-  ```
+- Добавьте адрес `192.168.89.208` в Ubuntu и настройте DNS согласно [общей инструкции Docker Compose](../instructions/docker-compose-services.md). Клиентам нужен доступ к этому IP по `443/tcp`.
 
 ## Запуск скрипта
 
@@ -23,6 +19,8 @@ Immich открывается по адресу `https://immich.ocean.home.arpa`
 По запросу `su` введите пароль `root` на Proxmox. Для применения конфигурации может понадобиться пароль `sudo` на Ubuntu. Другой адрес Proxmox или SSH-псевдоним можно указать аргументом команды `setup`.
 
 Скрипт подпишет сертификат через `homeCA`, сохранит файлы Immich в `~/certs/immich` и публичный сертификат CA в `~/certs/homeCA.crt`. Затем он запишет в `/etc/caddy/Caddyfile` единственный блок Immich, проверит конфигурацию и перезагрузит Caddy.
+
+После запуска скрипта задайте привязку блока Immich к выделенному IP и примените конфигурацию по [инструкции настройки Caddy](../instructions/docker-compose-services.md#2-проверьте-конфигурацию-caddy).
 
 ## Проверка
 
@@ -37,3 +35,5 @@ curl --fail --cacert homeCA.crt https://immich.ocean.home.arpa/api/server/ping
 ## Продление сертификата
 
 До истечения 365 дней повторите `./scripts/setup-https.sh setup`. Скрипт использует существующий ключ Immich и устанавливает новый сертификат.
+
+Скрипт заново записывает `/etc/caddy/Caddyfile`. Перед продлением сделайте его копию. После продления верните `bind 192.168.89.208` в блок Immich и восстановите другие блоки, если они были в файле. Проверьте конфигурацию и перезагрузите Caddy.

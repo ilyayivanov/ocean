@@ -97,40 +97,14 @@
      ```bash
      sudo chown -R 1000:1000 ~/docker/qbittorrent ~/docker/torrent/temp
      ```
-   * Откройте `~/docker/docker-compose.yml` (`nano ~/docker/docker-compose.yml`) и обновите `PUID`, `PGID` и путь тома:
-     ```yaml
-     services:
-       qbittorrent:
-         image: lscr.io/linuxserver/qbittorrent:latest
-         container_name: qbittorrent
-         ports:
-           - 8080:8080
-           - 6881:6881
-           - 6881:6881/udp
-         environment:
-           - PUID=1000
-           - PGID=1000
-           - UMASK=022
-           - TZ=Europe/Moscow
-           - WEBUI_PORT=8080
-           - TORRENTING_PORT=6881
-         volumes:
-           - ./qbittorrent:/config
-           - ./torrent/temp:/temp
-           - type: bind
-             source: /mnt/nas/media
-             target: /media
-             bind:
-               propagation: rshared
-         restart: unless-stopped
-     ```
+   * Обновите `PUID`, `PGID` и привязку `/mnt/nas/media` к `/media` по [общей инструкции Docker Compose](docker-compose-services.md).
      *(Примечание: `UMASK=022` задаёт права `755` для новых папок и `644` для файлов, чтобы Jellyfin (`UID=1002`) мог сразу читать скачанные раздачи).*
 
 4. **Запустите контейнер и обновите путь сохранения в веб-интерфейсе:**
    ```bash
    cd ~/docker && docker compose up -d
    ```
-   * Откройте `http://192.168.89.203:8080` -> **Options** -> **Downloads** и измените **Default Save Path** с `/download` на `/media` (или на нужную подпапку, например `/media/Downloads`).
+   * Откройте `http://qbittorrent.ocean.home.arpa/` -> **Options** -> **Downloads** и измените **Default Save Path** с `/download` на `/media` (или на нужную подпапку, например `/media/Downloads`).
 
 ### Этап 3. Перенастройка Proxmox и LXC-контейнера Jellyfin
 

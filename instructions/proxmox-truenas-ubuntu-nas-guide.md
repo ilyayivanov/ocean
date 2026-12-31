@@ -351,54 +351,16 @@
    ```
    *(Примечание: опция `x-systemd.automount` не держит сетевую папку подключенной в простое — система автоматически монтирует её в момент обращения и отключает через 60 секунд бездействия. Поэтому в спокойном состоянии `df -h` её не показывает — это нормальное поведение).*
 
-4. **Подготовьте локальные каталоги на SSD для Docker-контейнеров (владельцем останется ваш основной пользователь `UID=1000`, `GID=1000`):**
+4. **Настройте и запустите qBittorrent** по [общей инструкции Docker Compose](docker-compose-services.md).
+5. **Проверьте права доступа и узнайте временный пароль qBittorrent:**
    ```bash
-   mkdir -p ~/docker/torrent/temp ~/docker/qbittorrent
-   cd ~/docker
-   ```
-
-5. **Создайте файл `docker-compose.yml`:**
-   ```bash
-   nano docker-compose.yml
-   ```
-   Вставьте конфигурацию для запуска `qBittorrent` от имени `media_admin` (`PUID=1000`, `PGID=1000`) с полным доступом (`rw`) к единому датасету `/mnt/nas/media` (внутри контейнера монтируется в `/media`). Переменная `UMASK=022` задает права `750` для создаваемых папок и `640` для файлов, чтобы пользователь `media_admin` (`UID=1000`) имел полный доступ на чтение и запись, а пользователь `media_reader` (`GID=1001`, Jellyfin) — доступ строго на чтение:
-   ```yaml
-   services:
-     qbittorrent:
-       image: lscr.io/linuxserver/qbittorrent:latest
-       container_name: qbittorrent
-       ports:
-         - 8080:8080 # Веб-интерфейс qBittorrent
-         - 6881:6881
-         - 6881:6881/udp
-       environment:
-         - PUID=1000
-         - PGID=1000
-         - UMASK=022
-         - TZ=Europe/Moscow
-         - WEBUI_PORT=8080
-         - TORRENTING_PORT=6881
-       volumes:
-         - ./qbittorrent:/config
-         - ./torrent/temp:/temp # Буфер активных закачек на SSD
-         - type: bind
-           source: /mnt/nas/media
-           target: /media # Единый датасет media (UID 1000)
-           bind:
-             propagation: rshared
-       restart: unless-stopped
-   ```
-
-6. **Запустите контейнер, проверьте права доступа и узнайте временный пароль qBittorrent:**
-   ```bash
-   docker compose up -d
    docker exec -u 1000:1000 qbittorrent ls -la /media
    docker logs qbittorrent
    ```
    *(Примечание 1: проверять каталог `/media` внутри контейнера необходимо строго с флагом `-u 1000:1000`. По умолчанию `docker exec` запускается от имени `root` (`UID=0`), который из-за защиты NFS `Root Squash` преобразуется на сервере TrueNAS в анонимного пользователя `nobody` и получает ожидаемый отказ `Permission denied`, так как датасет защищен правами `750`).*
    *(Примечание 2: если в папке `/media` ранее уже были созданы файлы с другими правами, обновить их для чтения группой `1001` можно командой `docker exec -u 1000:1000 qbittorrent chmod -R u=rwX,g=rX,o= /media`).*
 
-7. **Настройте пути в веб-интерфейсе qBittorrent (`http://192.168.89.203:8080`):**
+6. **Настройте пути в веб-интерфейсе qBittorrent (`http://qbittorrent.ocean.home.arpa/`):**
    * Откройте *Options* -> *Downloads*.
    * *Default Save Path:* `/media` (при добавлении каждого торрента вы сможете сразу выбирать нужную целевую папку внутри `/media`, например `/media/Movies`, `/media/Shows` или `/media/Music`).
    * Включите *Keep incomplete torrent in:* `/temp` (чтобы случайная запись кусков во время скачивания шла на быстрый SSD, а в целевую папку на жестких дисках TrueNAS переносился уже готовый файл).
@@ -552,13 +514,44 @@
    ```
    Команда `vainfo` должна вывести список поддерживаемых аппаратных кодеков Intel Quick Sync (`VAProfileH264Main`, `VAProfileHEVCMain10`, `VAProfileAV1Profile0` и др.), а `ls -la /media` — содержимое вашего датасета `media` из TrueNAS.
 
-6. **Завершите настройку в веб-интерфейсе Jellyfin (`http://192.168.89.204:8096`):**
+6. **При новой установке завершите первичную настройку по адресу `http://192.168.89.204:8096/`:**
    * Пройдите мастер первичной настройки, создайте учетную запись администратора и добавьте библиотеки, указав пути внутри `/media` (например, `/media/Movies` с типом *Фильмы*, `/media/Shows` с типом *Сериалы* и `/media/Music` с типом *Музыка*).
    * **Включите аппаратное транскодирование:** откройте **Панель управления** -> **Воспроизведение** -> **Транскодирование**:
      * *Аппаратное ускорение:* выберите **Intel QuickSync (QSV)**.
      * Отметьте галочками аппаратное декодирование для форматов **H264**, **HEVC**, **VP9**, **AV1** и **HEVC 10bit**.
      * Прокрутите вниз и нажмите **Сохранить**.
    * **Включите DLNA-сервер (при необходимости):** перейдите в **Панель управления** -> **DLNA** -> поставьте галочку **Включить сервер DLNA** и нажмите **Сохранить**.
+
+### Шаг 5. Перенос Jellyfin на порт 80
+
+Если запись `jellyfin.ocean.home.arpa` уже настроена, из каталога проекта запустите [скрипт переноса](../scripts/setup-jellyfin-http.sh) командой `./scripts/setup-jellyfin-http.sh`. SSH при необходимости запросит пароль `root` для LXC. При неудачном запуске Jellyfin скрипт восстанавливает прежние настройки службы.
+
+Для ручного переноса выполните команды от имени `root` в консоли **LXC 102**. Сначала убедитесь, что порт 80 свободен. Если `ss` показывает слушающий процесс, освободите порт перед переносом.
+
+```bash
+ss -ltnp 'sport = :80'
+```
+
+Добавьте отдельный файл настроек systemd, чтобы служба могла открыть порт 80 от имени `media_reader`. Настройки пользователя и группы уже заданы на предыдущем шаге. [Документация systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#AmbientCapabilities=)
+
+```bash
+install -d /etc/systemd/system/jellyfin.service.d
+cat > /etc/systemd/system/jellyfin.service.d/20-http-port.conf <<'EOF'
+[Service]
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+EOF
+systemctl daemon-reload
+```
+
+Откройте `http://192.168.89.204:8096/` и в **Панель управления → Сеть** установите **локальный порт HTTP** (`Local HTTP port number`) в `80`. Сохраните настройки и перезапустите службу из консоли LXC. [Настройка портов Jellyfin](https://jellyfin.org/docs/general/post-install/networking/#port-bindings)
+
+```bash
+systemctl restart jellyfin
+ss -ltnp 'sport = :80'
+curl --fail http://192.168.89.204/System/Ping
+```
+
+Запись `jellyfin.ocean.home.arpa` на MikroTik должна указывать на `192.168.89.204`. Если для LXC действует сетевой фильтр, разрешите `80/tcp` из домашней сети и WireGuard. Откройте `http://jellyfin.ocean.home.arpa/` с клиентского устройства и обновите адрес в приложениях, где был сохранён порт `8096`.
 
 ---
 

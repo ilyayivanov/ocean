@@ -30,116 +30,16 @@
 
 ---
 
-## Шаг 2. Обновление файла `~/docker/docker-compose.yml`
+## Шаги 2 и 3. Настройка Compose и запуск Immich
 
-Откройте существующий файл конфигурации:
-```bash
-nano ~/docker/docker-compose.yml
-```
-
-Добавьте три основных сервиса Immich (`immich-server`, `immich-redis`, `immich-postgres`) к уже работающему `qbittorrent`. Замените `НАДЕЖНЫЙ_ПАРОЛЬ_БД` на свой пароль (используйте только латинские буквы и цифры, без спецсимволов):
-
-```yaml
-services:
-  qbittorrent:
-    image: lscr.io/linuxserver/qbittorrent:latest
-    container_name: qbittorrent
-    ports:
-      - 8080:8080 # Веб-интерфейс qBittorrent
-      - 6881:6881
-      - 6881:6881/udp
-    environment:
-      - PUID=1000
-      - PGID=1000
-      - UMASK=022
-      - TZ=Europe/Moscow
-      - WEBUI_PORT=8080
-      - TORRENTING_PORT=6881
-    volumes:
-      - ./qbittorrent:/config
-      - ./torrent/temp:/temp # Буфер активных закачек на SSD
-      - type: bind
-        source: /mnt/nas/media
-        target: /media # Единый датасет media (UID 1000)
-        bind:
-          propagation: rshared
-    restart: unless-stopped
-
-  immich-server:
-    container_name: immich_server
-    image: ghcr.io/immich-app/immich-server:release
-    user: "1100:1100" # Запуск от имени archive_admin (UID=1100) для записи в /mnt/nas/archive
-    ports:
-      - 2283:2283 # Веб-интерфейс и API Immich
-    environment:
-      - TZ=Europe/Moscow
-      - DB_HOSTNAME=immich_postgres
-      - DB_USERNAME=postgres
-      - DB_PASSWORD=НАДЕЖНЫЙ_ПАРОЛЬ_БД
-      - DB_DATABASE_NAME=immich
-      - REDIS_HOSTNAME=immich_redis
-    volumes:
-      - /etc/localtime:/etc/localtime:ro
-      - type: bind
-        source: /mnt/nas/archive/immich
-        target: /data # Служебные файлы, миниатюры и загрузки с телефонов
-        bind:
-          propagation: rshared
-      - type: bind
-        source: /mnt/nas/archive/custom
-        target: /external # Ваш личный архив со своей структурой папок
-        read_only: true # Защита от случайного удаления или изменения файлов из Immich
-        bind:
-          propagation: rshared
-    depends_on:
-      - immich-redis
-      - immich-postgres
-    restart: unless-stopped
-
-  immich-redis:
-    container_name: immich_redis
-    image: docker.io/valkey/valkey:9
-    healthcheck:
-      test: redis-cli ping || exit 1
-    restart: unless-stopped
-
-  immich-postgres:
-    container_name: immich_postgres
-    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
-    environment:
-      - POSTGRES_PASSWORD=НАДЕЖНЫЙ_ПАРОЛЬ_БД
-      - POSTGRES_USER=postgres
-      - POSTGRES_DB=immich
-      - POSTGRES_INITDB_ARGS=--data-checksums
-      - DB_STORAGE_TYPE=SSD
-    volumes:
-      - ./immich/postgres:/var/lib/postgresql/data # База данных на быстром NVMe SSD
-    shm_size: 128mb
-    restart: unless-stopped
-```
-
-**Ключевые особенности конфигурации:**
-* **`user: "1100:1100"`:** Позволяет `immich-server` записывать файлы в NFS-шару `/mnt/nas/archive/immich` от имени `archive_admin` без ошибок `Permission denied`.
-* **`propagation: rshared`:** Обеспечивает корректную работу с `x-systemd.automount` в `/etc/fstab`.
-* **`read_only: true` для `/external`:** Позволяет свободно управлять файлами в `/mnt/nas/archive/custom` с ПК или телефона по SMB, защищая оригиналы от случайного изменения или удаления через интерфейс Immich.
-
----
-
-## Шаг 3. Запуск базовых контейнеров Immich (без перезапуска `qbittorrent`)
-
-Чтобы развернуть сервисы Immich и не затрагивать уже работающий `qbittorrent`, укажите имена новых сервисов в команде запуска:
-
-```bash
-cd ~/docker
-docker compose up -d immich-server immich-redis immich-postgres
-```
+Образцы конфигурации, пароль PostgreSQL и команды запуска собраны в [общей инструкции Docker Compose](../instructions/docker-compose-services.md). Подготовьте данные по шагу 1 и запустите `immich-server` с его зависимостями. Затем настройте [HTTPS](immich-https-guide.md) перед первым входом.
 
 ---
 
 ## Шаг 4. Первичная настройка в веб-интерфейсе Immich и получение API-ключа
 
 1. **Создайте учетную запись администратора:**
-   * Откройте в браузере `http://192.168.89.203:2283` и пройдите мастер создания первого пользователя.
+   * Откройте в браузере `https://immich.ocean.home.arpa/` и пройдите мастер создания первого пользователя.
 
 2. **Отключите модуль машинного обучения (распознавание объектов/лиц):**
    * Нажмите на иконку профиля в правом верхнем углу -> **Администрирование** (*Administration*) -> **Настройки** (*Settings*) -> **Настройки машинного обучения** (*Machine Learning Settings*).
@@ -174,28 +74,7 @@ docker compose up -d immich-server immich-redis immich-postgres
    chmod 600 ~/docker/immich/api_key.secret
    ```
 
-2. **Добавьте сервис `immich-folder-album-creator` в `~/docker/docker-compose.yml`:**
-   Откройте `nano ~/docker/docker-compose.yml` и добавьте в блок `services:` (после `immich-postgres`) следующую секцию:
-
-   ```yaml
-     immich-folder-album-creator:
-       container_name: immich_folder_album_creator
-       image: salvoxia/immich-folder-album-creator:latest
-       environment:
-         - TZ=Europe/Moscow
-         - API_URL=http://immich_server:2283/api
-         - API_KEY_FILE=/immich_api_key.secret
-         - ROOT_PATH=/external
-         - CRON_EXPRESSION=0 * * * *
-         - ALBUM_LEVELS=2
-         - ALBUM_SEPARATOR= - 
-         - RUN_IMMEDIATELY=true
-       volumes:
-         - ./immich/api_key.secret:/immich_api_key.secret:ro
-       depends_on:
-         - immich-server
-       restart: unless-stopped
-   ```
+2. Секция `immich-folder-album-creator` находится в [общей инструкции Docker Compose](../instructions/docker-compose-services.md#3-подготовьте-данные-и-compose).
 
    **Пояснение параметров `immich-folder-album-creator` и логики рекурсии:**
    * **`API_URL=http://immich_server:2283/api`:** Обращение напрямую к контейнеру `immich_server` по внутренней сети Docker.
@@ -212,7 +91,7 @@ docker compose up -d immich-server immich-redis immich-postgres
 3. **Запустите новый контейнер и проверьте логи:**
    ```bash
    cd ~/docker
-   docker compose up -d --no-recreate immich-folder-album-creator
+   docker compose up -d --no-deps immich-folder-album-creator
    docker logs -f immich_folder_album_creator
    ```
    В логах должно отобразиться успешное подключение к серверу Immich, подсчет ассетов в `/external` и список созданных альбомов.
@@ -221,10 +100,6 @@ docker compose up -d immich-server immich-redis immich-postgres
 
 ## Полезные команды управления стеком
 
-* **Запустить новые сервисы, гарантированно не пересоздавая уже работающие:**
-  ```bash
-  docker compose up -d --no-recreate
-  ```
 * **Принудительно запустить синхронизацию альбомов вручную (не дожидаясь cron):**
   ```bash
   docker exec immich_folder_album_creator /script/immich_auto_album.sh

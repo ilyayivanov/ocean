@@ -1,92 +1,12 @@
 # Настройка MusicBrainz Picard и Lyrion Music Server для классической музыки (Docker / Ubuntu Server)
 
-Данная инструкция дополняет основную конфигурацию домашнего сервера (`VM 101 — Ubuntu Server 192.168.89.203`) и обеспечивает развертывание теггера **MusicBrainz Picard** и медиасервера **Lyrion Music Server (LMS 9.0+)** с корректным разграничением прав доступа (`media_admin` `1000:1000` для записи и `media_reader` `1000:1001` для чтения).
+Данная инструкция дополняет основную конфигурацию домашнего сервера (`VM 101 — Ubuntu Server 192.168.89.203`) и обеспечивает развертывание теггера **MusicBrainz Picard** и медиасервера **Lyrion Music Server (LMS 9.0+)** с корректным разграничением прав доступа (`media_admin` для записи и `media_reader` для чтения).
 
 ---
 
 ## 1. Развертывание контейнеров в Docker
 
-1. **Подключитесь к Ubuntu Server по SSH и создайте рабочие директории:**
-   ```bash
-   mkdir -p ~/docker/picard ~/docker/lms/config ~/docker/lms/playlists
-   cd ~/docker
-   ```
-
-2. **Добавьте сервисы `picard` и `lms` в файл `~/docker/docker-compose.yml`:**
-   ```yaml
-   services:
-     qbittorrent:
-       image: lscr.io/linuxserver/qbittorrent:latest
-       container_name: qbittorrent
-       ports:
-         - 8080:8080 # Веб-интерфейс qBittorrent
-         - 6881:6881
-         - 6881:6881/udp
-       environment:
-         - PUID=1000
-         - PGID=1000
-         - UMASK=027
-         - TZ=Europe/Moscow
-         - WEBUI_PORT=8080
-         - TORRENTING_PORT=6881
-       volumes:
-         - ./qbittorrent:/config
-         - ./torrent/temp:/temp # Буфер активных закачек на SSD
-         - type: bind
-           source: /mnt/nas/media
-           target: /media # Единый датасет media (UID 1000)
-           bind:
-             propagation: rshared
-       restart: unless-stopped
-
-     picard:
-       image: jlesage/musicbrainz-picard:latest
-       container_name: picard
-       ports:
-         - 5800:5800 # Веб-интерфейс Picard
-       environment:
-         - USER_ID=1000
-         - GROUP_ID=1000
-         - UMASK=027
-         - TZ=Europe/Moscow
-         - DARK_MODE=1
-         - KEEP_APP_RUNNING=1
-       volumes:
-         - ./picard:/config:rw
-         - type: bind
-           source: /mnt/nas/media
-           target: /storage
-           bind:
-             propagation: rshared
-       restart: unless-stopped
-
-     lms:
-       image: lmscommunity/lyrionmusicserver:stable
-       container_name: lms
-       network_mode: host
-       environment:
-         - PUID=1000
-         - PGID=1001
-         - TZ=Europe/Moscow
-         - HTTP_PORT=9000
-       volumes:
-         - ./lms/config:/config:rw
-         - ./lms/playlists:/playlist:rw
-         - type: bind
-           source: /mnt/nas/media/Music
-           target: /music
-           read_only: true
-           bind:
-             propagation: rshared
-       restart: unless-stopped
-   ```
-
-3. **Запустите обновленный стек:**
-   ```bash
-   docker compose up -d
-   ```
-   * Веб-интерфейс **MusicBrainz Picard**: `http://192.168.89.203:5800`
-   * Веб-интерфейс **Lyrion Music Server**: `http://192.168.89.203:9000`
+Выделите IP-адреса и запустите контейнеры по [общей инструкции Docker Compose](../instructions/docker-compose-services.md). После настройки DNS откройте Picard по адресу `http://picard.ocean.home.arpa/`, а Lyrion — по адресу `http://lyrion.ocean.home.arpa:9000/`.
 
 ---
 
@@ -149,7 +69,7 @@ $if(%conductorsort%,$set(conductorsort,%conductorsort%))
 
 ---
 
-## 3. Базовая настройка Lyrion Music Server (`http://192.168.89.203:9000`)
+## 3. Базовая настройка Lyrion Music Server (`http://lyrion.ocean.home.arpa:9000`)
 
 1. **Основные настройки (Settings -> Basic Settings):**
    * Папка медиатеки (*Media Folders*): `/music`
@@ -158,4 +78,4 @@ $if(%conductorsort%,$set(conductorsort,%conductorsort%))
    * Включите группировку произведений по тегу `WORK` (*Group Classical Works*).
    * Отметьте отображение ролей **Композиторы (Composers)** и **Дирижеры (Conductors)** в главном меню.
 3. **Современный интерфейс (Settings -> Manage Plugins):**
-   * Установите плагин **Material Skin** и перезапустите сервер по запросу. После активации современный адаптивный интерфейс (включая мобильную версию) станет доступен по адресу `http://192.168.89.203:9000/material`.
+   * Установите плагин **Material Skin** и перезапустите сервер по запросу. После активации современный адаптивный интерфейс (включая мобильную версию) станет доступен по адресу `http://lyrion.ocean.home.arpa:9000/material`.
